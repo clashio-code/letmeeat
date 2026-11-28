@@ -2147,6 +2147,16 @@ jobs:
               if (!strcmp(n, "getMethodID")) { *ret = U32(jnew(JM_MTH, kn, jstrv(a[1].lo), jstrv(a[2].lo))); return 1; }
               if (!strcmp(n, "getFieldID")) { *ret = U32(jnew(JM_FLD, kn, jstrv(a[1].lo), jstrv(a[2].lo))); return 1; }
               if (!strcmp(n, "getConstructorID")) { *ret = U32(jnew(JM_MTH, kn, "<init>", jstrv(a[1].lo))); return 1; }
+              if (!strcmp(n, "newProxyInstance")) {
+                /* newProxyInstance(int tag, Class interfaceClass): game membuat objek proxy Java palsu untuk listener
+                 * (IAP/Ads callback, dkk). Sebelumnya TIDAK ditangani -> default stub (nilai asal) -> proxy tidak valid
+                 * -> SIGSEGV saat IL2CPP memanggil method apapun di proxy itu. Di sini: objek placeholder valid (JM_STR
+                 * generik), supaya pointer-nya tidak-null dan bisa dikembalikan/diteruskan dengan aman. Tag (a[0].lo)
+                 * disimpan di field 'n' untuk referensi debug. */
+                JObj *px = jnew(JM_STR, kn, "", ""); px->s = strdup(""); px->n = (uint32_t)a[0].lo;
+                L("[host] ReflectionHelper.newProxyInstance(tag=%u, kelas=%s) -> proxy placeholder %p\n", (unsigned)a[0].lo, kn, (void *)px);
+                *ret = U32(px); return 1;
+              }
               return 0;
             }
             if (!strcmp(c, "com/silvertree/cordy/FileIO") || !strcmp(c, "com/silvertree/cordy/fileio/FileIOImp")) {
