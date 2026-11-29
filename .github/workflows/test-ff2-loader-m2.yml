@@ -1,21 +1,20 @@
-name: FF2 loader M2 v2 (fix trace_or_raw forward decl) - compile + dry-run
+name: FF2 loader M2-fix (GetScanLine progresif) - compile
 
-# M2 v2: perbaikan bug compile dari v1 - ddsurf_build() memanggil
-# trace_or_raw() SEBELUM forward declaration-nya muncul di file (forward
-# decl itu ditaruh tepat sebelum dd_build(), posisinya di belakang blok
-# ddsurf_build() yang baru ditambahkan). Tanpa forward decl, compiler C
-# menebak signature implisit 'int()', lalu konflik dgn definisi asli
-# 'void *(const char*, void*)' yang muncul belakangan -> compile error.
-# Fix: tambah forward declaration sendiri tepat sebelum ddsurf_build().
+# Fix dari hasil test M2: game terjebak busy-loop >167 juta panggilan
+# IDirectDraw::GetScanLine dalam 45 detik, frame tampil tetap 0.
+# Sebabnya: dd_GetScanLine SELALU return 0 (statis) - game yang polling
+# scanline sambil menunggu baris tertentu (sinkronisasi v-sync manual
+# gaya DirectDraw lama) jadi menunggu selamanya karena nilai tidak
+# pernah berubah.
 #
-# Isi M2 (tidak berubah dari v1): SDL2 window+renderer sungguhan +
-# IDirectDrawSurface lengkap (36 slot vtable sesuai urutan resmi ddraw.h)
-# dgn Lock/Unlock/Blt/Flip yang benar2 menampilkan piksel.
+# Fix: dd_GetScanLine & dd_GetVerticalBlankStatus sekarang progresif,
+# dihitung dari waktu nyata (ms_now/CLOCK_MONOTONIC) mensimulasikan
+# refresh 60Hz, scanline bergerak 0..g_dm_h tiap siklus ~16.67ms.
 #
 # Cara pakai:
-# 1. Commit file ini sebagai .github/workflows/test-ff2-loader-m2-v2.yml
-# 2. Pastikan ff2/FeedingFrenzyTwo.exe ada di repo (opsional, utk cek --dry)
-# 3. Run workflow manual lewat tab Actions.
+# 1. Commit file ini sebagai .github/workflows/test-ff2-loader-scanline-fix.yml
+# 2. Run workflow manual lewat tab Actions.
+# 3. Unduh artifact, pindahkan ff2_loader ke device, jalankan ulang script .sh.
 
 on:
   workflow_dispatch: {}
@@ -35,14 +34,16 @@ jobs:
           sudo apt-get update -o Acquire::Retries=2 -o Acquire::http::Timeout=15
           sudo apt-get install -y gcc-multilib g++-multilib libsdl2-dev:i386 pkg-config
 
-      - name: "Tulis source ff2_loader.c (M2 v2: fix trace_or_raw)"
+      - name: "Tulis source ff2_loader.c (fix GetScanLine progresif)"
         run: |
           mkdir -p src
           cat > src/ff2_loader.c <<'FF2_LOADER_EOF'
           /*
-           * ff2_loader.c - M1: muat FeedingFrenzyTwo.exe (PE32 x86) di Linux/box86 tanpa Wine,
-           * lalu catat fungsi Windows apa saja yang dipanggil. Belum ada gambar, suara, kontrol.
-           * Inti diambil dari luxor_loader v20. -DDRYRUN: hanya parse import.
+           * ff2_loader.c - M2: muat FeedingFrenzyTwo.exe (PE32 x86) di Linux/box86 tanpa Wine.
+           * M1: loader + pencatat panggilan API.  M2 (ini): DirectDraw software (surface di memori,
+           * Blt/BltFast/Lock/Flip/color key/palette/clipper) ditampilkan lewat SDL2, plus input
+           * mouse/keyboard/gamepad. Belum ada suara (DirectSound & BASS masih gagal-init) = M3.
+           * Inti diambil dari luxor_loader v20. -DDRYRUN: hanya parse import (tanpa SDL).
            */
           #define _GNU_SOURCE
           #include <stdint.h>
@@ -72,6 +73,7 @@ jobs:
           #define CAN_EXEC 1
           #include <asm/ldt.h>
           #include <ucontext.h>
+          #define SDL_MAIN_HANDLED
           #include <SDL2/SDL.h>
           #endif
           #ifdef __i386__
@@ -99,6 +101,9 @@ jobs:
           static void *g_peb;
           static U g_image_size, g_text_lo, g_text_hi;
           static void trace_dump(void);
+          static void gfx_service(void);
+          static void dd_stats(void);
+          static int g_main_tid;
           #ifdef CAN_EXEC
           static void *trace_wrap(const char *name, void *target);
           #endif
@@ -516,7 +521,7 @@ jobs:
           static U WINAPI w_GetTickCount(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (U)(ts.tv_sec * 1000ull + ts.tv_nsec / 1000000); }
           static U WINAPI w_QueryPerformanceCounter(int64_t *c) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); *c = (int64_t)ts.tv_sec * 1000000000ll + ts.tv_nsec; return 1; }
           static U WINAPI w_QueryPerformanceFrequency(int64_t *f) { *f = 1000000000ll; return 1; }
-          static void WINAPI w_Sleep(U ms) { usleep(ms * 1000u); }
+          static void WINAPI w_Sleep(U ms) { gfx_service(); usleep(ms * 1000u); }
 
           /* ------------------------------------------------------------------ */
           /* KERNEL32: sinkronisasi dan thread                                   */
@@ -716,32 +721,12 @@ jobs:
           typedef struct { char name[64]; U proc; } Wcls;
           typedef struct { int used, w, h, shown; U proc, style, exstyle, userdata, id; } Win;
           typedef struct { int used; U hwnd, id, ms, proc, due; } Tmr;
+          static int g_dm_w = 800, g_dm_h = 600, g_dm_bpp = 32;   /* mode layar yang dilihat game */
+          static float g_cx = 400, g_cy = 300;                    /* kursor (koordinat game) */
+          static uint8_t g_key[256], g_key_hit[256];
+          static U g_main_hwnd = 0x00020000u; static int g_main_set;
           static Wcls g_cls[16]; static int g_ncls;
           static Win g_wins[16];
-
-          #ifdef CAN_EXEC
-          /* ------------------------------------------------------------------ */
-          /* M2: SDL2 window + renderer sungguhan, dibuat sekali saat window     */
-          /* Win32 pertama kali benar2 ditampilkan (ShowWindow dgn cmd != 0).    */
-          /* Window Win32 "virtual" (struct Win) TETAP ada sbg sumber kebenaran  */
-          /* logic (ukuran, style) - SDL2 window ini cuma permukaan tampilannya. */
-          /* ------------------------------------------------------------------ */
-          static SDL_Window *g_sdlwin;
-          static SDL_Renderer *g_renderer;
-          static SDL_Texture *g_present_tex; static int g_present_tex_w, g_present_tex_h;
-
-          static void ensure_sdl_window(U w, U h) {
-              if (g_sdlwin) return;
-              if (SDL_Init(SDL_INIT_VIDEO) != 0) { fprintf(stderr, "[ll] SDL_Init gagal: %s\n", SDL_GetError()); _exit(96); }
-              g_sdlwin = SDL_CreateWindow("Feeding Frenzy 2", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED,
-                                           (int)(w ? w : 800), (int)(h ? h : 600), SDL_WINDOW_SHOWN);
-              if (!g_sdlwin) { fprintf(stderr, "[ll] SDL_CreateWindow gagal: %s\n", SDL_GetError()); _exit(96); }
-              g_renderer = SDL_CreateRenderer(g_sdlwin, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
-              if (!g_renderer) g_renderer = SDL_CreateRenderer(g_sdlwin, -1, SDL_RENDERER_SOFTWARE);
-              fprintf(stderr, "[ll] SDL window+renderer siap (%dx%d)\n", (int)(w ? w : 800), (int)(h ? h : 600));
-          }
-          #endif
-
           static Tmr g_tmr[16];
           static Msg g_q[256]; static unsigned g_qh, g_qt;
           static pthread_mutex_t g_qm = PTHREAD_MUTEX_INITIALIZER;
@@ -772,6 +757,7 @@ jobs:
               Win *win = &g_wins[i]; memset(win, 0, sizeof *win); win->used = 1; win->proc = proc; win->style = style; win->exstyle = exs;
               win->w = w > 0 && w < 10000 ? w : 640; win->h = h > 0 && h < 10000 ? h : 480;
               U hwnd = 0x00020000u + (U)i;
+              if (!g_main_set) { g_main_set = 1; g_main_hwnd = hwnd; }
               fprintf(stderr, "[win] CreateWindow '%s' judul='%s' %dx%d -> %08x\n", cn, name ? name : "", w, h, hwnd);
               U cs[12] = { (U)(uintptr_t)param, hinst, menu, parent, (U)h, (U)w, (U)y, (U)x, style, (U)(uintptr_t)name, (U)(uintptr_t)cls, exs };
               send_msg(hwnd, 0x81, 0, (U)(uintptr_t)cs); /* WM_NCCREATE */
@@ -785,12 +771,7 @@ jobs:
           static U WINAPI w_SetWindowLongA(U h, I idx, U val) { Win *w = win_get(h); U *p = w ? win_long(w, idx) : NULL; if (!p) return 0; U old = *p; *p = val; return old; }
           static U WINAPI w_ShowWindow(U h, I cmd) {
               Win *w = win_get(h); if (!w) return 0; int was = w->shown; w->shown = cmd != 0;
-              if (w->shown && !was) {
-                  post(h, 0x1C, 1, 0); post(h, 0x06, 1, 0); post(h, 0x07, 0, 0); /* ACTIVATEAPP, ACTIVATE, SETFOCUS */
-          #ifdef CAN_EXEC
-                  ensure_sdl_window(w->w, w->h); /* M2: window Win32 pertama ditampilkan -> buat window SDL2 sungguhan */
-          #endif
-              }
+              if (w->shown && !was) { post(h, 0x1C, 1, 0); post(h, 0x06, 1, 0); post(h, 0x07, 0, 0); } /* ACTIVATEAPP, ACTIVATE, SETFOCUS */
               return was;
           }
           static U WINAPI w_SetWindowPos(U h, U after, I x, I y, I cx, I cy, U fl) { (void)after;(void)x;(void)y; Win *w = win_get(h); if (w && !(fl & 1) && cx > 0 && cy > 0) { w->w = cx; w->h = cy; } return 1; }
@@ -817,7 +798,7 @@ jobs:
               }
           }
           static int take_msg(Msg *out, U hwnd, U lo, U hi, int remove) {
-              timers_pump(); int found = 0;
+              gfx_service(); timers_pump(); int found = 0;
               pthread_mutex_lock(&g_qm);
               for (unsigned i = g_qh; i != g_qt; i++) {
                   Msg m = g_q[i % 256];
@@ -840,11 +821,14 @@ jobs:
           }
           static U WINAPI w_IsDialogMessageA(U h, void *m) { (void)h;(void)m; return 0; }
           static U WINAPI w_RegisterWindowMessageA(const char *n) { static U next = 0xC100; fprintf(stderr, "[win] RegisterWindowMessage %s\n", n); return next++; }
-          static U WINAPI w_GetSystemMetrics(I i) { return i == 0 ? 640 : i == 1 ? 480 : 0; }
+          static U WINAPI w_GetSystemMetrics(I i) { return i == 0 ? (U)g_dm_w : i == 1 ? (U)g_dm_h : 0; }
           static U WINAPI w_EnumDisplaySettingsA(const char *dev, U mode, uint8_t *dm) {
               (void)dev; if (!dm) return 0;
-              U w = 640, h = 480, bpp = 32;
-              if (mode < 2) bpp = mode ? 32 : 16; else if (mode < 0xFFFFFFFEu) return 0;
+              static const U res[][2] = { {640, 480}, {800, 600}, {1024, 768} };
+              U w, h, bpp;
+              if (mode == 0xFFFFFFFFu || mode == 0xFFFFFFFEu) { w = (U)g_dm_w; h = (U)g_dm_h; bpp = (U)g_dm_bpp; } /* ENUM_CURRENT/REGISTRY_SETTINGS */
+              else if (mode < 6) { w = res[mode / 2][0]; h = res[mode / 2][1]; bpp = (mode & 1) ? 32 : 16; }
+              else return 0;
               uint16_t sz = 124; memcpy(dm + 36, &sz, 2);
               U v[5] = { bpp, w, h, 0, 60 }, fields = 0x5C0000u; memcpy(dm + 40, &fields, 4); memcpy(dm + 104, v, sizeof v); return 1;
           }
@@ -854,9 +838,12 @@ jobs:
           static U WINAPI w_LoadIconA(U i, const char *n) { (void)i;(void)n; return 1; }
           static U WINAPI w_LoadCursorA(U i, const char *n) { (void)i;(void)n; return 1; }
           static U WINAPI w_LoadStringA(U i, U id, char *buf, I n) { (void)i;(void)id; if (n > 0) buf[0] = 0; return 0; }
-          static U WINAPI w_GetAsyncKeyState(I vk) { (void)vk; return 0; }
-          static U WINAPI w_GetCursorPos(I *pt) { pt[0] = 320; pt[1] = 240; return 1; }
-          static U WINAPI w_SetCursorPos(I x, I y) { (void)x;(void)y; return 1; }
+          static U WINAPI w_GetAsyncKeyState(I vk) {
+              gfx_service(); if (vk < 0 || vk > 255) return 0;
+              U r = (g_key[vk] ? 0x8000u : 0u) | g_key_hit[vk]; g_key_hit[vk] = 0; return r;
+          }
+          static U WINAPI w_GetCursorPos(I *pt) { gfx_service(); pt[0] = (I)g_cx; pt[1] = (I)g_cy; return 1; }
+          static U WINAPI w_SetCursorPos(I x, I y) { g_cx = (float)x; g_cy = (float)y; return 1; }
           static I WINAPI w_ShowCursor(I show) { static I c; c += show ? 1 : -1; return c; }
           static U WINAPI w_ClipCursor(const void *r) { (void)r; return 1; }
           static U WINAPI w_SetCapture(U h) { (void)h; return 0; }
@@ -930,221 +917,683 @@ jobs:
           static U WINAPI w_DirectSoundCreate(const void *g, U *out, void *outer) { (void)g;(void)outer; if (out) *out = 0; fprintf(stderr, "[snd] DirectSoundCreate -> NODRIVER (M1)\n"); return 0x88780078u; }
 
           /* ------------------------------------------------------------------ */
-          /* DirectDraw tiruan (M1: catat parameter, belum menggambar)            */
+          /* DirectDraw software (M2): surface di memori, tampil lewat SDL2        */
           /* ------------------------------------------------------------------ */
           typedef struct { void **vt; int ref; } DDObj;
           static void *g_dd1_vt[23], *g_dd2_vt[24];
           static DDObj g_dd1 = { g_dd1_vt, 0 }, g_dd2 = { g_dd2_vt, 0 };
-          #define E_NOTIMPL_ 0x80004001u
+          #define E_NOTIMPL_     0x80004001u
+          #define E_NOIFACE_     0x80004002u
+          #define E_FAIL_        0x80004005u
+          #define E_INVALIDARG_  0x80070057u
+          #define E_NOMEM_       0x8007000Eu
+          #define DDERR_NOTFOUND_    0x887600FFu
+          #define DDERR_INVALIDRECT_ 0x88760096u
+          #define DDERR_SURFACELOST_ 0x887601C2u
           #define DDL(...) fprintf(stderr, "[ddraw] " __VA_ARGS__)
+          static int g_ddlog;      /* FF2_DDLOG=1: log tiap panggilan DirectDraw (dibatasi) */
+          #define DDV(...) do { if (g_ddlog) fprintf(stderr, "[ddraw] " __VA_ARGS__); } while (0)
+
+          typedef struct DDP { void **vt; int ref; U ent[256]; } DDP;      /* IDirectDrawPalette */
+          typedef struct DDC { void **vt; int ref; U hwnd; } DDC;          /* IDirectDrawClipper */
+          typedef struct DDS DDS;                                          /* IDirectDrawSurface(2,3) */
+          struct DDS {
+              void **vt; int ref, dead;
+              int w, h, bpp, pitch, primary;
+              U rm, gm, bm, am, pff, caps;
+              uint8_t *pix;
+              DDS *back, *front;
+              int cks, ckd; U sk0, sk1, dk0, dk1;
+              DDP *pal; DDC *clip; int locked;
+          };
+          static void *g_dds_vt[40], *g_ddp_vt[7], *g_ddc_vt[9];
+          static DDS *g_prim;             /* primary surface (yang tampil di layar) */
+          static DDP *g_gpal;             /* palette terakhir yang dipasang          */
+          static volatile int g_dirty;    /* isi primary berubah, belum ditampilkan  */
+          static U g_last_present;
+          static struct { unsigned blt, bltfast, fill, lock, flip, present, keyed, stretch, convert, unsup; } g_ds;
+
+          static void dd_stats(void) {
+              fprintf(stderr, "[ddraw] statistik: blt=%u bltfast=%u colorfill=%u lock=%u flip=%u frame=%u | key=%u stretch=%u konversi=%u tak-didukung=%u\n",
+                      g_ds.blt, g_ds.bltfast, g_ds.fill, g_ds.lock, g_ds.flip, g_ds.present, g_ds.keyed, g_ds.stretch, g_ds.convert, g_ds.unsup);
+          }
+
+          static void *trace_or_raw(const char *name, void *fn);
+          static void gfx_open(int w, int h, int bpp);
+          static void gfx_present(void);
 
           /* ------------------------------------------------------------------ */
-          /* M2: IDirectDrawSurface sungguhan - backing buffer RAM + present SDL2 */
-          /*                                                                      */
-          /* Setiap surface (primary ATAU back buffer) punya buffer piksel di    */
-          /* RAM (malloc, 32bpp XRGB/ARGB). Lock() kembalikan pointer+pitch ke   */
-          /* buffer itu supaya game menulis piksel langsung spt ke VRAM asli.    */
-          /* Blt()/Flip() ke primary surface men-trigger present: salin buffer   */
-          /* ke SDL2 texture lalu render ke window.                              */
+          /* Layar + input (SDL2). Window Win32 asli tidak ada; satu window SDL   */
+          /* dipakai. Tampilan = isi primary surface -> tekstur SDL, diskalakan   */
+          /* ke layar (letterbox). Env: FF2_WINDOWED=1 (window biasa, utk PC),    */
+          /* FF2_SWRENDER=1 (renderer software), FF2_NEAREST=1 (tanpa smoothing), */
+          /* FF2_NOCURSOR=1 (jangan gambar kursor kotak), FF2_CURSOR=1 (paksa).   */
           /* ------------------------------------------------------------------ */
           #ifdef CAN_EXEC
-          #define DDSCAPS_PRIMARYSURFACE 0x200u
+          static SDL_Window *g_win; static SDL_Renderer *g_ren; static SDL_Texture *g_tex;
+          static int g_tex_w, g_tex_h, g_tex_bpp;
+          static SDL_GameController *g_pad; static int g_soft_cursor;
+          static int on_main(void) { return (int)syscall(SYS_gettid) == g_main_tid; }
 
-          typedef struct DDSurf {
-              void **vt; int ref;
-              U width, height, pitch;
-              uint8_t *pixels;              /* buffer 32bpp, width*height*4 byte */
-              int is_primary;
-              struct DDSurf *attached_back; /* utk primary: back buffer pasangannya (target Flip) */
-          } DDSurf;
-
-          static void *g_ddsurf_vt[36];
-          static int g_ddsurf_built;
-
-          static void ddsurf_present(DDSurf *s) {
-              if (!g_sdlwin) ensure_sdl_window(s->width, s->height);
-              if (!g_renderer) return;
-              if (!g_present_tex || (U)g_present_tex_w != s->width || (U)g_present_tex_h != s->height) {
-                  if (g_present_tex) SDL_DestroyTexture(g_present_tex);
-                  g_present_tex = SDL_CreateTexture(g_renderer, SDL_PIXELFORMAT_ARGB8888,
-                                                     SDL_TEXTUREACCESS_STREAMING, (int)s->width, (int)s->height);
-                  g_present_tex_w = (int)s->width; g_present_tex_h = (int)s->height;
+          static void gfx_open(int w, int h, int bpp) {
+              if (!g_win) {
+                  if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER) != 0) {
+                      fprintf(stderr, "[gfx] SDL_Init(video+pad) gagal: %s, coba video saja\n", SDL_GetError());
+                      if (SDL_Init(SDL_INIT_VIDEO) != 0) { fprintf(stderr, "[gfx] SDL_Init gagal: %s (game jalan tanpa layar)\n", SDL_GetError()); return; }
+                  }
+                  fprintf(stderr, "[gfx] video driver=%s\n", SDL_GetCurrentVideoDriver() ? SDL_GetCurrentVideoDriver() : "?");
+                  int windowed = getenv("FF2_WINDOWED") != NULL;
+                  g_win = SDL_CreateWindow("Feeding Frenzy 2", SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, w, h,
+                                           windowed ? 0 : SDL_WINDOW_FULLSCREEN_DESKTOP);
+                  if (!g_win) { fprintf(stderr, "[gfx] SDL_CreateWindow gagal: %s\n", SDL_GetError()); return; }
+                  SDL_SetHint(SDL_HINT_RENDER_SCALE_QUALITY, getenv("FF2_NEAREST") ? "0" : "1");
+                  Uint32 rf = getenv("FF2_SWRENDER") ? SDL_RENDERER_SOFTWARE : SDL_RENDERER_ACCELERATED;
+                  g_ren = SDL_CreateRenderer(g_win, -1, rf);
+                  if (!g_ren && rf != SDL_RENDERER_SOFTWARE) {
+                      fprintf(stderr, "[gfx] renderer akselerasi gagal (%s), coba software\n", SDL_GetError());
+                      g_ren = SDL_CreateRenderer(g_win, -1, SDL_RENDERER_SOFTWARE);
+                  }
+                  if (!g_ren) { fprintf(stderr, "[gfx] SDL_CreateRenderer gagal: %s (game jalan tanpa layar)\n", SDL_GetError()); return; }
+                  SDL_RendererInfo ri;
+                  if (SDL_GetRendererInfo(g_ren, &ri) == 0) fprintf(stderr, "[gfx] renderer=%s\n", ri.name);
+                  SDL_StartTextInput();
+                  g_soft_cursor = !getenv("FF2_NOCURSOR") && (getenv("FF2_CURSOR") != NULL || !windowed);
               }
-              if (!g_present_tex) return;
-              SDL_UpdateTexture(g_present_tex, NULL, s->pixels, (int)s->pitch);
-              SDL_RenderClear(g_renderer);
-              SDL_RenderCopy(g_renderer, g_present_tex, NULL, NULL);
-              SDL_RenderPresent(g_renderer);
+              if (!g_ren) return;
+              if (g_tex && g_tex_w == w && g_tex_h == h && g_tex_bpp == bpp) return;
+              if (g_tex) SDL_DestroyTexture(g_tex);
+              g_tex = SDL_CreateTexture(g_ren, bpp == 16 ? SDL_PIXELFORMAT_RGB565 : SDL_PIXELFORMAT_RGB888,
+                                        SDL_TEXTUREACCESS_STREAMING, w, h);
+              if (!g_tex) { fprintf(stderr, "[gfx] SDL_CreateTexture gagal: %s\n", SDL_GetError()); return; }
+              SDL_SetTextureBlendMode(g_tex, SDL_BLENDMODE_NONE);
+              SDL_RenderSetLogicalSize(g_ren, w, h);
+              g_tex_w = w; g_tex_h = h; g_tex_bpp = bpp;
+              fprintf(stderr, "[gfx] tekstur %dx%d %dbpp siap\n", w, h, bpp);
           }
-          static U WINAPI ddsurf_QueryInterface(DDSurf *self, const U *iid, DDSurf **out) {
-              (void)iid; self->ref++; if (out) *out = self; return 0;
-          }
-          static U WINAPI ddsurf_AddRef(DDSurf *self) { return (U)++self->ref; }
-          static U WINAPI ddsurf_Release(DDSurf *self) {
-              if (--self->ref <= 0) { free(self->pixels); free(self); return 0; }
-              return (U)self->ref;
-          }
-          /* --- stub aman utk metode yang (sejauh trace M1) tidak pernah dipanggil game,
-                 tapi WAJIB tetap ada slotnya di vtable supaya index method lain yg
-                 dipakai (Lock/Unlock/Blt/Flip/dst) tidak bergeser --- */
-          static U WINAPI ddsurf_AddAttachedSurface(DDSurf *s, void *a) { (void)s;(void)a; return 0; }
-          static U WINAPI ddsurf_AddOverlayDirtyRect(DDSurf *s, void *a) { (void)s;(void)a; return E_NOTIMPL_; }
-          static U WINAPI ddsurf_Blt(DDSurf *self, const U *destrect, DDSurf *src, const U *srcrect, U flags, const void *fx) {
-              (void)destrect;(void)srcrect;(void)flags;(void)fx;
-              if (src && src->pixels && self->pixels && src->width == self->width && src->height == self->height)
-                  memcpy(self->pixels, src->pixels, (size_t)self->pitch * self->height);
-              if (self->is_primary) ddsurf_present(self);
-              return 0;
-          }
-          static U WINAPI ddsurf_BltBatch(DDSurf *s, void *a, U b, U c) { (void)s;(void)a;(void)b;(void)c; return E_NOTIMPL_; }
-          static U WINAPI ddsurf_BltFast(DDSurf *s, U a, U b, DDSurf *src, void *r, U fl) { (void)s;(void)a;(void)b;(void)src;(void)r;(void)fl; return E_NOTIMPL_; }
-          static U WINAPI ddsurf_DeleteAttachedSurface(DDSurf *s, U a, DDSurf *b) { (void)s;(void)a;(void)b; return 0; }
-          static U WINAPI ddsurf_EnumAttachedSurfaces(DDSurf *s, void *ctx, void *cb) { (void)s;(void)ctx;(void)cb; return 0; }
-          static U WINAPI ddsurf_EnumOverlayZOrders(DDSurf *s, U fl, void *ctx, void *cb) { (void)s;(void)fl;(void)ctx;(void)cb; return 0; }
-          static U WINAPI ddsurf_Flip(DDSurf *self, DDSurf *target, U flags) {
-              (void)target;(void)flags;
-              if (self->attached_back && self->attached_back->pixels && self->pixels)
-                  memcpy(self->pixels, self->attached_back->pixels, (size_t)self->pitch * self->height);
-              ddsurf_present(self);
-              return 0;
-          }
-          static U WINAPI ddsurf_GetAttachedSurface(DDSurf *self, const U *caps, DDSurf **out) {
-              (void)caps; if (out) *out = self->attached_back ? self->attached_back : self; if (self->attached_back) self->attached_back->ref++; return 0;
-          }
-          static U WINAPI ddsurf_GetBltStatus(DDSurf *s, U fl) { (void)s;(void)fl; return 0; }
-          static U WINAPI ddsurf_GetCaps(DDSurf *s, U *caps) { (void)s; if (caps && caps[0] > 4 && caps[0] <= 380) memset(caps + 1, 0, caps[0] - 4); return 0; }
-          static U WINAPI ddsurf_GetClipper(DDSurf *s, void **out) { (void)s; if (out) *out = NULL; return 0x80004002u; }
-          static U WINAPI ddsurf_GetColorKey(DDSurf *s, U fl, void *ck) { (void)s;(void)fl;(void)ck; return E_NOTIMPL_; }
-          static U WINAPI ddsurf_GetDC(DDSurf *self, U *hdc) { if (hdc) *hdc = 0x00040000u + ((U)(uintptr_t)self & 0xFFFu); return 0; }
-          static U WINAPI ddsurf_GetFlipStatus(DDSurf *s, U fl) { (void)s;(void)fl; return 0; }
-          static U WINAPI ddsurf_GetOverlayPosition(DDSurf *s, I *x, I *y) { (void)s; if (x) *x = 0; if (y) *y = 0; return 0; }
-          static U WINAPI ddsurf_GetPalette(DDSurf *s, void **out) { (void)s; if (out) *out = NULL; return 0x80004002u; }
-          static U WINAPI ddsurf_GetPixelFormat(DDSurf *s, U *pf) {
-              (void)s; if (pf && pf[0] > 0 && pf[0] <= 100) { memset(pf, 0, pf[0]); pf[0] = 32; pf[1] = 0x40; pf[3] = 32; pf[4] = 0xFF0000; pf[5] = 0xFF00; pf[6] = 0xFF; }
-              return 0;
-          }
-          static U WINAPI ddsurf_GetSurfaceDesc(DDSurf *self, U *desc) {
-              U size = desc[0] ? desc[0] : 108; if (size > 124) size = 108; memset(desc, 0, size);
-              desc[0] = size; desc[2] = self->height; desc[3] = self->width; desc[4] = self->pitch;
-              desc[21] = 32; desc[22] = 0xFF0000; desc[23] = 0xFF00; desc[24] = 0xFF;
-              return 0;
-          }
-          static U WINAPI ddsurf_Initialize(DDSurf *s, void *dd, void *desc) { (void)s;(void)dd;(void)desc; return 0x80004002u; } /* DDERR_ALREADYINITIALIZED kalau dipanggil ulang; aman di-stub */
-          static U WINAPI ddsurf_IsLost(DDSurf *self) { (void)self; return 0; }
-          static U WINAPI ddsurf_Lock(DDSurf *self, const U *rect, U *desc, U flags, U ev) {
-              (void)rect;(void)flags;(void)ev;
-              if (!desc) return E_NOTIMPL_;
-              U size = desc[0] ? desc[0] : 108; if (size > 124) size = 108;
-              memset(desc, 0, size);
-              desc[0] = size; desc[1] = 0x1000u | 0x8u; /* DDSD_LPSURFACE|DDSD_PITCH */
-              desc[2] = self->height; desc[3] = self->width; desc[4] = self->pitch;
-              desc[17] = (U)(uintptr_t)self->pixels; /* lpSurface - offset khas layout DDSURFACEDESC 32bit */
-              DDL("Lock %ux%u pitch=%u -> buf=%p\n", self->width, self->height, self->pitch, self->pixels);
-              return 0;
-          }
-          static U WINAPI ddsurf_ReleaseDC(DDSurf *self, U hdc) { (void)self;(void)hdc; return 0; }
-          static U WINAPI ddsurf_Restore(DDSurf *self) { (void)self; return 0; }
-          static U WINAPI ddsurf_SetClipper(DDSurf *self, void *clip) { (void)self;(void)clip; return 0; }
-          static U WINAPI ddsurf_SetColorKey(DDSurf *self, U flags, const void *ck) { (void)self;(void)flags;(void)ck; return 0; }
-          static U WINAPI ddsurf_SetOverlayPosition(DDSurf *s, I x, I y) { (void)s;(void)x;(void)y; return E_NOTIMPL_; }
-          static U WINAPI ddsurf_SetPalette(DDSurf *s, void *pal) { (void)s;(void)pal; return 0; }
-          static U WINAPI ddsurf_Unlock(DDSurf *self, const void *rect) { (void)self;(void)rect; return 0; }
-          static U WINAPI ddsurf_UpdateOverlay(DDSurf *s, void *sr, DDSurf *dst, void *dr, U fl, void *fx) { (void)s;(void)sr;(void)dst;(void)dr;(void)fl;(void)fx; return E_NOTIMPL_; }
-          static U WINAPI ddsurf_UpdateOverlayDisplay(DDSurf *s, U fl) { (void)s;(void)fl; return E_NOTIMPL_; }
-          static U WINAPI ddsurf_UpdateOverlayZOrder(DDSurf *s, U fl, DDSurf *ref) { (void)s;(void)fl;(void)ref; return E_NOTIMPL_; }
 
-          static void *trace_or_raw(const char *name, void *fn); /* forward decl - dipakai sebelum definisi aslinya muncul di bawah */
-          static void ddsurf_build(void) {
-              if (g_ddsurf_built) return; g_ddsurf_built = 1;
-              /* Urutan vtable HARUS sama persis dengan layout resmi IDirectDrawSurface
-                 (3 IUnknown + 29 metode, urutan sesuai header ddraw.h asli) - index
-                 salah = game panggil fungsi yang salah lewat vtable C++. */
-          #define M(n) { "IDirectDrawSurface::" #n, (void *)ddsurf_##n }
-              static const struct { const char *n; void *f; } m[32] = {
-                  M(QueryInterface), M(AddRef), M(Release),
-                  M(AddAttachedSurface), M(AddOverlayDirtyRect), M(Blt), M(BltBatch), M(BltFast),
-                  M(DeleteAttachedSurface), M(EnumAttachedSurfaces), M(EnumOverlayZOrders), M(Flip),
-                  M(GetAttachedSurface), M(GetBltStatus), M(GetCaps), M(GetClipper), M(GetColorKey), M(GetDC),
-                  M(GetFlipStatus), M(GetOverlayPosition), M(GetPalette), M(GetPixelFormat), M(GetSurfaceDesc),
-                  M(Initialize), M(IsLost), M(Lock), M(ReleaseDC), M(Restore), M(SetClipper), M(SetColorKey),
-                  M(SetOverlayPosition), M(SetPalette),
-              };
-          #undef M
-              for (int i = 0; i < 32; i++) g_ddsurf_vt[i] = trace_or_raw(m[i].n, m[i].f);
-              /* Unlock dan tiga Update* ditambahkan belakangan di header asli (urutan
-                 mereka setelah SetPalette) - daftarkan terpisah supaya array literal
-                 di atas tetap pas hitungannya dan mudah diperiksa manual. */
-              g_ddsurf_vt[32] = trace_or_raw("IDirectDrawSurface::Unlock", (void *)ddsurf_Unlock);
-              g_ddsurf_vt[33] = trace_or_raw("IDirectDrawSurface::UpdateOverlay", (void *)ddsurf_UpdateOverlay);
-              g_ddsurf_vt[34] = trace_or_raw("IDirectDrawSurface::UpdateOverlayDisplay", (void *)ddsurf_UpdateOverlayDisplay);
-              g_ddsurf_vt[35] = trace_or_raw("IDirectDrawSurface::UpdateOverlayZOrder", (void *)ddsurf_UpdateOverlayZOrder);
+          static void draw_soft_cursor(void) {
+              if (!g_soft_cursor) return;
+              int x = (int)g_cx, y = (int)g_cy;
+              SDL_Rect a = { x - 1, y - 1, 12, 12 }, b = { x, y, 10, 10 };
+              SDL_SetRenderDrawColor(g_ren, 0, 0, 0, 255); SDL_RenderFillRect(g_ren, &a);
+              SDL_SetRenderDrawColor(g_ren, 255, 255, 255, 255); SDL_RenderFillRect(g_ren, &b);
           }
-          static DDSurf *ddsurf_alloc(U w, U h, int is_primary) {
-              ddsurf_build();
-              DDSurf *s = calloc(1, sizeof *s);
-              s->vt = g_ddsurf_vt; s->ref = 1; s->width = w ? w : 640; s->height = h ? h : 480;
-              s->pitch = s->width * 4; s->pixels = calloc(1, (size_t)s->pitch * s->height);
-              s->is_primary = is_primary;
+
+          static void gfx_present(void) {
+              if (!g_ren || !g_prim || g_prim->dead || !g_prim->pix || !on_main()) return;
+              if (!g_tex || g_prim->w != g_tex_w || g_prim->h != g_tex_h || g_prim->bpp != g_tex_bpp) gfx_open(g_prim->w, g_prim->h, g_prim->bpp);
+              if (!g_tex) return;
+              SDL_UpdateTexture(g_tex, NULL, g_prim->pix, g_prim->pitch);
+              SDL_RenderClear(g_ren);
+              SDL_RenderCopy(g_ren, g_tex, NULL, NULL);
+              draw_soft_cursor();
+              SDL_RenderPresent(g_ren);
+              g_dirty = 0; g_last_present = ms_now(); g_ds.present++;
+          }
+
+          /* ---- input: mouse/keyboard SDL + gamepad -> pesan Win32 ----------------
+             Gamepad: stik kiri/D-pad = kursor, A = klik kiri, B = klik kanan,
+             X = ketik "PLAYER", Y = backspace, START = Enter, SELECT = Esc,
+             SELECT+START = keluar. */
+          static U mouse_lp(void) { return ((U)(I)g_cx & 0xFFFFu) | ((U)(I)g_cy << 16); }
+          static U mouse_wp(void) { return (g_key[1] ? 1u : 0u) | (g_key[2] ? 2u : 0u) | (g_key[4] ? 0x10u : 0u); }
+          static void set_key(int vk, int down) { if (vk < 0 || vk > 255) return; if (down && !g_key[vk]) g_key_hit[vk] = 1; g_key[vk] = (uint8_t)down; }
+          static void key_event(int vk, int ch, int down) {
+              set_key(vk, down);
+              post(g_main_hwnd, down ? 0x100 : 0x101, (U)vk, down ? 1u : 0xC0000001u);
+              if (down && ch) post(g_main_hwnd, 0x102, (U)ch, 1u); /* WM_CHAR */
+          }
+          static int sdl_vk(SDL_Keycode k) {
+              if (k >= 'a' && k <= 'z') return (int)k - 32;
+              if (k >= '0' && k <= '9') return (int)k;
+              switch (k) {
+                  case SDLK_RETURN: return 13; case SDLK_ESCAPE: return 27; case SDLK_SPACE: return 32; case SDLK_BACKSPACE: return 8;
+                  case SDLK_TAB: return 9; case SDLK_LEFT: return 37; case SDLK_UP: return 38; case SDLK_RIGHT: return 39; case SDLK_DOWN: return 40;
+                  case SDLK_LSHIFT: case SDLK_RSHIFT: return 16; case SDLK_LCTRL: case SDLK_RCTRL: return 17;
+                  default: return 0;
+              }
+          }
+          static void clamp_cursor(void) {
+              if (g_cx < 0) g_cx = 0; if (g_cy < 0) g_cy = 0;
+              if (g_cx > g_dm_w - 1) g_cx = (float)(g_dm_w - 1);
+              if (g_cy > g_dm_h - 1) g_cy = (float)(g_dm_h - 1);
+          }
+          static void input_poll(void) {
+              SDL_Event e;
+              while (SDL_PollEvent(&e)) {
+                  switch (e.type) {
+                  case SDL_QUIT: fprintf(stderr, "[ll] SDL_QUIT: keluar\n"); trace_dump(); _exit(0);
+                  case SDL_MOUSEMOTION:
+                      g_cx = (float)e.motion.x; g_cy = (float)e.motion.y; clamp_cursor();
+                      post(g_main_hwnd, 0x200, mouse_wp(), mouse_lp()); break;
+                  case SDL_MOUSEBUTTONDOWN: case SDL_MOUSEBUTTONUP: {
+                      int d = e.type == SDL_MOUSEBUTTONDOWN;
+                      int vk = e.button.button == SDL_BUTTON_LEFT ? 1 : e.button.button == SDL_BUTTON_RIGHT ? 2 : e.button.button == SDL_BUTTON_MIDDLE ? 4 : 0;
+                      if (!vk) break;
+                      g_cx = (float)e.button.x; g_cy = (float)e.button.y; clamp_cursor(); set_key(vk, d);
+                      post(g_main_hwnd, vk == 1 ? (d ? 0x201u : 0x202u) : vk == 2 ? (d ? 0x204u : 0x205u) : (d ? 0x207u : 0x208u), mouse_wp(), mouse_lp());
+                      break; }
+                  case SDL_KEYDOWN: case SDL_KEYUP: {
+                      int d = e.type == SDL_KEYDOWN, vk = sdl_vk(e.key.keysym.sym);
+                      if (vk) key_event(vk, (d && (vk == 13 || vk == 8 || vk == 27 || vk == 9)) ? vk : 0, d);
+                      break; }
+                  case SDL_TEXTINPUT:
+                      for (const char *p = e.text.text; *p; p++) if ((unsigned char)*p >= 32 && (unsigned char)*p < 127) post(g_main_hwnd, 0x102, (U)(unsigned char)*p, 1u);
+                      break;
+                  default: break;
+                  }
+              }
+              static U last_scan;
+              U now = ms_now();
+              if (!g_pad && now - last_scan > 1000) {
+                  last_scan = now;
+                  for (int i = 0; i < SDL_NumJoysticks() && !g_pad; i++) if (SDL_IsGameController(i)) g_pad = SDL_GameControllerOpen(i);
+                  if (g_pad) { fprintf(stderr, "[ll] gamepad: %s\n", SDL_GameControllerName(g_pad)); if (!getenv("FF2_NOCURSOR")) g_soft_cursor = 1; }
+              }
+              static U last; U dt = now - last;
+              if (!g_pad || dt < 8) return;
+              last = now; if (dt > 50) dt = 50;
+          #define BTN(b) SDL_GameControllerGetButton(g_pad, SDL_CONTROLLER_BUTTON_##b)
+              if (BTN(BACK) && BTN(START)) { fprintf(stderr, "[ll] SELECT+START: keluar\n"); trace_dump(); _exit(0); }
+              float ax = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_LEFTX) / 32767.0f;
+              float ay = SDL_GameControllerGetAxis(g_pad, SDL_CONTROLLER_AXIS_LEFTY) / 32767.0f;
+              if (ax > -0.18f && ax < 0.18f) ax = 0;
+              if (ay > -0.18f && ay < 0.18f) ay = 0;
+              ax *= ax < 0 ? -ax : ax; ay *= ay < 0 ? -ay : ay;
+              if (BTN(DPAD_LEFT)) ax = -0.6f;
+              if (BTN(DPAD_RIGHT)) ax = 0.6f;
+              if (BTN(DPAD_UP)) ay = -0.6f;
+              if (BTN(DPAD_DOWN)) ay = 0.6f;
+              if (ax != 0 || ay != 0) {
+                  float speed = g_dm_w * 1.1f / 1000.0f * dt;     /* selebar layar ~0,9 detik */
+                  g_cx += ax * speed; g_cy += ay * speed; clamp_cursor();
+                  post(g_main_hwnd, 0x200, mouse_wp(), mouse_lp());
+              }
+              static int prev[6];
+              int cur[6] = { BTN(A), BTN(B), BTN(X), BTN(Y), BTN(START), BTN(BACK) };
+              for (int i = 0; i < 6; i++) {
+                  if (cur[i] == prev[i]) continue;
+                  prev[i] = cur[i]; int d = cur[i];
+                  if (i < 2) { set_key(i + 1, d); post(g_main_hwnd, (i ? 0x204u : 0x201u) + (d ? 0u : 1u), mouse_wp(), mouse_lp()); }
+                  else if (i == 2) { if (d) for (const char *p = "PLAYER"; *p; p++) { key_event(*p, *p, 1); key_event(*p, 0, 0); } }
+                  else if (i == 3) key_event(8, 8, d);
+                  else if (i == 4) key_event(13, 13, d);
+                  else key_event(27, 27, d);
+              }
+          #undef BTN
+          }
+          #else
+          static void gfx_open(int w, int h, int bpp) { (void)w; (void)h; (void)bpp; }
+          static void gfx_present(void) { }
+          #endif
+
+          /* Dipanggil dari Sleep, PeekMessage, GetMessage, GetAsyncKeyState: ambil input
+             dan tampilkan frame kalau isi primary berubah (maks ~70 fps). */
+          static void gfx_service(void) {
+          #ifdef CAN_EXEC
+              if (!g_ren || !on_main()) return;
+              U now = ms_now();
+              static U last_in;
+              if (now - last_in >= 3) { last_in = now; input_poll(); }
+              if (g_dirty && now - g_last_present >= 14) gfx_present();
+          #endif
+          }
+
+          /* ------------------------------------------------------------------ */
+          /* Surface: piksel disimpan di memori biasa. Format 8/16/24/32 bpp.     */
+          /* ------------------------------------------------------------------ */
+          static inline U px_rd(const uint8_t *p, int bpp) {
+              switch (bpp) {
+                  case 8: return *p;
+                  case 16: return *(const uint16_t *)p;
+                  case 24: return (U)p[0] | ((U)p[1] << 8) | ((U)p[2] << 16);
+                  default: return *(const U *)p;
+              }
+          }
+          static inline void px_wr(uint8_t *p, int bpp, U v) {
+              switch (bpp) {
+                  case 8: *p = (uint8_t)v; break;
+                  case 16: *(uint16_t *)p = (uint16_t)v; break;
+                  case 24: p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); break;
+                  default: *(U *)p = v; break;
+              }
+          }
+          static inline U ch_get(U v, U mask) {
+              if (!mask) return 0;
+              int sh = __builtin_ctz(mask); U bits = (U)__builtin_popcount(mask), c = (v & mask) >> sh;
+              if (bits == 8) return c;
+              if (bits > 8) return c >> (bits - 8);
+              return (c * 255u) / ((1u << bits) - 1u);
+          }
+          static inline U ch_put(U c8, U mask) {
+              if (!mask) return 0;
+              int sh = __builtin_ctz(mask); U bits = (U)__builtin_popcount(mask);
+              U c = bits >= 8 ? (c8 << (bits - 8)) : (c8 >> (8 - bits));
+              return (c << sh) & mask;
+          }
+          static U to_argb(const DDS *s, U raw) {
+              if (s->bpp == 8) {
+                  DDP *p = s->pal ? s->pal : g_gpal; U e = p ? p->ent[raw & 255] : (raw & 255) * 0x010101u;
+                  return 0xFF000000u | ((e & 255u) << 16) | (e & 0xFF00u) | ((e >> 16) & 255u);
+              }
+              return ((s->am ? ch_get(raw, s->am) : 255u) << 24) | (ch_get(raw, s->rm) << 16) | (ch_get(raw, s->gm) << 8) | ch_get(raw, s->bm);
+          }
+          static U from_argb(const DDS *d, U a) {
+              U r = (a >> 16) & 255, g = (a >> 8) & 255, b = a & 255;
+              if (d->bpp == 8) return (r * 30 + g * 59 + b * 11) / 100;
+              return ch_put(r, d->rm) | ch_put(g, d->gm) | ch_put(b, d->bm) | (d->am ? ch_put(a >> 24, d->am) : 0);
+          }
+          static U cmask_of(const DDS *s) { return s->bpp == 8 ? 0xFFu : (s->rm | s->gm | s->bm); }
+          static int same_fmt(const DDS *a, const DDS *b) { return a->bpp == b->bpp && a->rm == b->rm && a->gm == b->gm && a->bm == b->bm && a->am == b->am; }
+          static inline int key_hit(U raw, U lo, U hi, U cm) { raw &= cm; return raw >= (lo & cm) && raw <= (hi & cm); }
+          static int s_ok(const DDS *s) { return s && !s->dead && s->pix; }
+
+          static int *g_xm; static int g_xm_n;
+          /* Blt generik: stretch (nearest), mirror, color fill, color key sumber/tujuan,
+             konversi format. flags = DDBLT_*; fx = DDBLTFX. */
+          static U surf_blt(DDS *d, const I *dr, DDS *s, const I *sr, U flags, const U *fx) {
+              I D[4] = { 0, 0, d->w, d->h };
+              if (dr) memcpy(D, dr, sizeof D);
+              int dw = D[2] - D[0], dh = D[3] - D[1];
+              if (dw <= 0 || dh <= 0) return 0;
+              int bd = d->bpp / 8;
+              int cx0 = D[0] < 0 ? -D[0] : 0, cx1 = D[2] > d->w ? d->w - D[0] : dw;   /* bagian dest yang tidak kena clip */
+              int cy0 = D[1] < 0 ? -D[1] : 0, cy1 = D[3] > d->h ? d->h - D[1] : dh;
+              if (cx0 >= cx1 || cy0 >= cy1) return 0;
+              int n = cx1 - cx0;
+
+              if (flags & 0x400) { /* DDBLT_COLORFILL */
+                  U c = fx ? fx[20] : 0; g_ds.fill++;
+                  for (int j = cy0; j < cy1; j++) {
+                      uint8_t *p = d->pix + (size_t)(D[1] + j) * d->pitch + (size_t)(D[0] + cx0) * bd;
+                      for (int i = 0; i < n; i++, p += bd) px_wr(p, d->bpp, c);
+                  }
+                  return 0;
+              }
+              if (!s) return E_INVALIDARG_;
+              I S[4] = { 0, 0, s->w, s->h };
+              if (sr) memcpy(S, sr, sizeof S);
+              int sw = S[2] - S[0], sh = S[3] - S[1];
+              if (sw <= 0 || sh <= 0) return 0;
+              if (S[0] < 0 || S[1] < 0 || S[2] > s->w || S[3] > s->h) return DDERR_INVALIDRECT_;
+
+              DDS tmp; uint8_t *tbuf = NULL;
+              if (s == d) { /* sumber = tujuan: salin dulu area sumber supaya aman kalau saling tumpang tindih */
+                  size_t rb = (size_t)sw * (size_t)(s->bpp / 8);
+                  tbuf = malloc(rb * (size_t)sh); if (!tbuf) return E_NOMEM_;
+                  for (int y = 0; y < sh; y++) memcpy(tbuf + y * rb, s->pix + (size_t)(S[1] + y) * s->pitch + (size_t)S[0] * (size_t)(s->bpp / 8), rb);
+                  tmp = *s; tmp.pix = tbuf; tmp.pitch = (int)rb; tmp.w = sw; tmp.h = sh; s = &tmp;
+                  S[0] = 0; S[1] = 0; S[2] = sw; S[3] = sh;
+              }
+              int bs = s->bpp / 8, same = same_fmt(d, s);
+              int mlr = 0, mud = 0;
+              if ((flags & 0x800) && fx) { mlr = (fx[1] & 2) != 0; mud = (fx[1] & 4) != 0; }
+              int uks = ((flags & 0x8000) && s->cks) || ((flags & 0x10000) && fx);
+              U skl = s->sk0, skh = s->sk1;
+              if ((flags & 0x10000) && fx) { skl = fx[23]; skh = fx[24]; }
+              int ukd = (flags & 0x2000) && d->ckd;
+              U cms = cmask_of(s), cmd = cmask_of(d);
+              if (sw != dw || sh != dh) g_ds.stretch++;
+              if (uks || ukd) g_ds.keyed++;
+              if (!same) g_ds.convert++;
+
+              if (n > g_xm_n) { g_xm = realloc(g_xm, (size_t)n * sizeof *g_xm); g_xm_n = n; }
+              for (int i = 0; i < n; i++) { int ix = cx0 + i; if (mlr) ix = dw - 1 - ix; g_xm[i] = S[0] + (int)((int64_t)ix * sw / dw); }
+
+              for (int j = cy0; j < cy1; j++) {
+                  int iy = mud ? dh - 1 - j : j, sy = S[1] + (int)((int64_t)iy * sh / dh);
+                  const uint8_t *srow = s->pix + (size_t)sy * s->pitch;
+                  uint8_t *drow = d->pix + (size_t)(D[1] + j) * d->pitch + (size_t)(D[0] + cx0) * bd;
+                  if (same && !uks && !ukd && !mlr && sw == dw) { memcpy(drow, srow + (size_t)g_xm[0] * bs, (size_t)n * bd); continue; }
+          #define SAME_LOOP(T) \
+                  for (int i = 0; i < n; i++) { \
+                      T v = *(const T *)(srow + (size_t)g_xm[i] * sizeof(T)); \
+                      if (uks && key_hit((U)v, skl, skh, cms)) continue; \
+                      T *dp = (T *)(drow + (size_t)i * sizeof(T)); \
+                      if (ukd && !key_hit((U)*dp, d->dk0, d->dk1, cmd)) continue; \
+                      *dp = v; }
+                  if (same && bd == 4) { SAME_LOOP(U) }
+                  else if (same && bd == 2) { SAME_LOOP(uint16_t) }
+                  else {
+                      for (int i = 0; i < n; i++) {
+                          U raw = px_rd(srow + (size_t)g_xm[i] * bs, s->bpp);
+                          if (uks && key_hit(raw, skl, skh, cms)) continue;
+                          uint8_t *dp = drow + (size_t)i * bd;
+                          if (ukd && !key_hit(px_rd(dp, d->bpp), d->dk0, d->dk1, cmd)) continue;
+                          px_wr(dp, d->bpp, same ? raw : from_argb(d, to_argb(s, raw)));
+                      }
+                  }
+          #undef SAME_LOOP
+              }
+              free(tbuf);
+              return 0;
+          }
+
+          static void pf_fill(const DDS *s, U *pf) { /* DDPIXELFORMAT: size, flags, fourcc, bpp, R, G, B, A */
+              memset(pf, 0, 32); pf[0] = 32; pf[1] = s->pff; pf[3] = (U)s->bpp; pf[4] = s->rm; pf[5] = s->gm; pf[6] = s->bm; pf[7] = s->am;
+          }
+          static void fmt_display(int bpp, U *r, U *g, U *b) {
+              if (bpp == 16) { *r = 0xF800; *g = 0x07E0; *b = 0x001F; } else { *r = 0xFF0000; *g = 0xFF00; *b = 0xFF; }
+          }
+          static DDS *dds_new(int w, int h, int bpp, U rm, U gm, U bm, U am, U pff) {
+              DDS *s = calloc(1, sizeof *s); if (!s) return NULL;
+              s->vt = g_dds_vt; s->ref = 1; s->w = w; s->h = h; s->bpp = bpp; s->pitch = (w * (bpp / 8) + 3) & ~3;
+              s->rm = rm; s->gm = gm; s->bm = bm; s->am = am; s->pff = pff;
+              s->pix = calloc(1, (size_t)s->pitch * (size_t)h + 64);
+              if (!s->pix) { free(s); return NULL; }
               return s;
           }
-          #endif /* CAN_EXEC */
 
+          /* ---- IDirectDrawSurface (v1/v2/v3 berbagi satu vtable 40 slot) ---- */
+          static U WINAPI dds_QueryInterface(DDS *s, const U *iid, DDS **out) {
+              DDV("Surface::QueryInterface %08x\n", iid ? iid[0] : 0);
+              if (iid && (iid[0] == 0x6C14DB81u || iid[0] == 0x57805885u || iid[0] == 0xDA044E00u || iid[0] == 0)) { s->ref++; *out = s; return 0; }
+              *out = NULL; return E_NOIFACE_;
+          }
+          static U WINAPI dds_AddRef(DDS *s) { return (U)++s->ref; }
+          static U WINAPI dds_Release(DDS *s) {
+              if (!s) return 0;
+              if (s->ref > 0) s->ref--;
+              if (s->ref == 0 && !(s->front && !s->front->dead)) {
+                  s->dead = 1; if (s == g_prim) g_prim = NULL;
+                  free(s->pix); s->pix = NULL;
+                  if (s->back && !s->back->dead) { s->back->dead = 1; free(s->back->pix); s->back->pix = NULL; }
+              }
+              return (U)s->ref;
+          }
+          static U WINAPI dds_AddAttachedSurface(DDS *s, DDS *o) { (void)s; (void)o; return 0; }
+          static U WINAPI dds_AddOverlayDirtyRect(DDS *s, const I *r) { (void)s; (void)r; return E_NOTIMPL_; }
+          static U WINAPI dds_Blt(DDS *d, const I *dr, DDS *s, const I *sr, U fl, const U *fx) {
+              if (!s_ok(d) || (s && !s_ok(s))) return DDERR_SURFACELOST_;
+              if (++g_ds.blt <= 8)
+                  DDL("Blt dst=%p%s(%dx%d %dbpp) rect=[%d,%d,%d,%d] src=%p rect=[%d,%d,%d,%d] flags=0x%x\n", (void *)d, d == g_prim ? "(PRIMARY)" : "", d->w, d->h, d->bpp,
+                      dr ? dr[0] : -1, dr ? dr[1] : -1, dr ? dr[2] : -1, dr ? dr[3] : -1, (void *)s,
+                      sr ? sr[0] : -1, sr ? sr[1] : -1, sr ? sr[2] : -1, sr ? sr[3] : -1, fl);
+              if (fl & ~(0x400u | 0x8000u | 0x2000u | 0x10000u | 0x800u | 0x01000000u | 0x08000000u | 0x200u)) {
+                  static int once; if (!once++) DDL("peringatan: Blt flags=0x%x ada bit yang belum didukung\n", fl);
+                  g_ds.unsup++;
+              }
+              U r = surf_blt(d, dr, s, sr, fl, fx);
+              if (!r && d == g_prim) g_dirty = 1;
+              return r;
+          }
+          static U WINAPI dds_BltBatch(DDS *s, void *b, U n, U fl) { (void)s; (void)b; (void)n; (void)fl; return E_NOTIMPL_; }
+          static U WINAPI dds_BltFast(DDS *d, U x, U y, DDS *s, const I *sr, U trans) {
+              if (!s_ok(d) || !s_ok(s)) return DDERR_SURFACELOST_;
+              g_ds.bltfast++;
+              I S[4] = { 0, 0, s->w, s->h };
+              if (sr) memcpy(S, sr, sizeof S);
+              I D[4] = { (I)x, (I)y, (I)x + (S[2] - S[0]), (I)y + (S[3] - S[1]) };
+              if (g_ds.bltfast <= 5) DDL("BltFast dst=%p(%dx%d) x=%d y=%d src=%p rect=[%d,%d,%d,%d] trans=0x%x\n", (void *)d, d->w, d->h, (I)x, (I)y, (void *)s, S[0], S[1], S[2], S[3], trans);
+              U r = surf_blt(d, D, s, S, ((trans & 1) ? 0x8000u : 0) | ((trans & 2) ? 0x2000u : 0), NULL);
+              if (!r && d == g_prim) g_dirty = 1;
+              return r;
+          }
+          static U WINAPI dds_DeleteAttachedSurface(DDS *s, U fl, DDS *o) { (void)s; (void)fl; (void)o; return 0; }
+          static U WINAPI dds_EnumAttachedSurfaces(DDS *s, void *ctx, void *cb) { (void)s; (void)ctx; (void)cb; return 0; }
+          static U WINAPI dds_EnumOverlayZOrders(DDS *s, U fl, void *ctx, void *cb) { (void)s; (void)fl; (void)ctx; (void)cb; return 0; }
+          static U WINAPI dds_Flip(DDS *s, DDS *tgt, U fl) {
+              (void)fl; g_ds.flip++;
+              DDS *b = tgt ? tgt : s->back;
+              if (!s_ok(s) || !s_ok(b)) return DDERR_SURFACELOST_;
+              uint8_t *t = s->pix; s->pix = b->pix; b->pix = t;      /* tukar halaman: back jadi isi lama, persis flip asli */
+              if (s == g_prim) { g_dirty = 1; gfx_present(); }
+              return 0;
+          }
+          static U WINAPI dds_GetAttachedSurface(DDS *s, const U *caps, DDS **out) {
+              U want = caps ? caps[0] : 0;
+              if ((want & 0x4) && s->back) { s->back->ref++; *out = s->back; return 0; }
+              if ((want & 0x20) && s->front) { s->front->ref++; *out = s->front; return 0; }
+              DDV("GetAttachedSurface caps=0x%x -> tidak ada\n", want);
+              *out = NULL; return DDERR_NOTFOUND_;
+          }
+          static U WINAPI dds_GetBltStatus(DDS *s, U fl) { (void)s; (void)fl; return 0; }
+          static U WINAPI dds_GetCaps(DDS *s, U *caps) { if (caps) caps[0] = s->caps; return 0; }
+          static U WINAPI dds_GetClipper(DDS *s, DDC **out) { if (!s->clip) { *out = NULL; return E_FAIL_; } s->clip->ref++; *out = s->clip; return 0; }
+          static U WINAPI dds_GetColorKey(DDS *s, U fl, U *k) {
+              if (!k) return E_INVALIDARG_;
+              if ((fl & 8) && s->cks) { k[0] = s->sk0; k[1] = s->sk1; return 0; }
+              if ((fl & 2) && s->ckd) { k[0] = s->dk0; k[1] = s->dk1; return 0; }
+              return E_FAIL_;
+          }
+          static U WINAPI dds_GetDC(DDS *s, U *out) { (void)s; if (out) *out = 0x00060000u; DDV("Surface::GetDC\n"); return 0; }
+          static U WINAPI dds_GetFlipStatus(DDS *s, U fl) { (void)s; (void)fl; return 0; }
+          static U WINAPI dds_GetOverlayPosition(DDS *s, I *x, I *y) { (void)s; (void)x; (void)y; return E_NOTIMPL_; }
+          static U WINAPI dds_GetPalette(DDS *s, DDP **out) { if (!s->pal) { *out = NULL; return E_FAIL_; } s->pal->ref++; *out = s->pal; return 0; }
+          static U WINAPI dds_GetPixelFormat(DDS *s, U *pf) { if (!pf) return E_INVALIDARG_; pf_fill(s, pf); return 0; }
+          static U WINAPI dds_GetSurfaceDesc(DDS *s, U *d) {
+              if (!d) return E_INVALIDARG_;
+              memset(d, 0, 108); d[0] = 108; d[1] = 0x1u | 0x2u | 0x4u | 0x8u | 0x1000u;
+              d[2] = (U)s->h; d[3] = (U)s->w; d[4] = (U)s->pitch; pf_fill(s, d + 18); d[26] = s->caps; return 0;
+          }
+          static U WINAPI dds_Initialize(DDS *s, void *dd, void *desc) { (void)s; (void)dd; (void)desc; return 0; }
+          static U WINAPI dds_IsLost(DDS *s) { return s_ok(s) ? 0 : DDERR_SURFACELOST_; }
+          static U WINAPI dds_Lock(DDS *s, const I *r, U *d, U fl, void *ev) {
+              (void)fl; (void)ev;
+              if (!s_ok(s)) return DDERR_SURFACELOST_;
+              if (!d) return E_INVALIDARG_;
+              I R[4] = { 0, 0, s->w, s->h };
+              if (r) memcpy(R, r, sizeof R);
+              if (R[0] < 0 || R[1] < 0 || R[2] > s->w || R[3] > s->h || R[0] >= R[2] || R[1] >= R[3]) return DDERR_INVALIDRECT_;
+              s->locked++; g_ds.lock++;
+              if (g_ds.lock <= 5) DDL("Lock surface=%p%s %dx%d %dbpp rect=%s\n", (void *)s, s == g_prim ? "(PRIMARY)" : "", s->w, s->h, s->bpp, r ? "sebagian" : "penuh");
+              memset(d, 0, 108); d[0] = 108; d[1] = 0x1u | 0x2u | 0x4u | 0x8u | 0x800u | 0x1000u;
+              d[2] = (U)s->h; d[3] = (U)s->w; d[4] = (U)s->pitch;
+              d[9] = (U)(uintptr_t)(s->pix + (size_t)R[1] * s->pitch + (size_t)R[0] * (size_t)(s->bpp / 8));
+              pf_fill(s, d + 18); d[26] = s->caps;
+              return 0;
+          }
+          static U WINAPI dds_ReleaseDC(DDS *s, U dc) { (void)dc; if (s == g_prim) g_dirty = 1; return 0; }
+          static U WINAPI dds_Restore(DDS *s) { (void)s; return 0; }
+          static U WINAPI dds_SetClipper(DDS *s, DDC *c) { s->clip = c; return 0; }
+          static U WINAPI dds_SetColorKey(DDS *s, U fl, const U *k) {
+              U lo = k ? k[0] : 0, hi = k ? ((fl & 1) ? k[1] : k[0]) : 0;
+              DDL("SetColorKey flags=0x%x %s lo=0x%x hi=0x%x\n", fl, k ? "" : "(hapus)", lo, hi);
+              if (fl & 8) { s->cks = k != NULL; s->sk0 = lo; s->sk1 = hi; }
+              if (fl & 2) { s->ckd = k != NULL; s->dk0 = lo; s->dk1 = hi; }
+              return 0;
+          }
+          static U WINAPI dds_SetOverlayPosition(DDS *s, I x, I y) { (void)s; (void)x; (void)y; return E_NOTIMPL_; }
+          static U WINAPI dds_SetPalette(DDS *s, DDP *p) { s->pal = p; if (p) g_gpal = p; return 0; }
+          static U WINAPI dds_Unlock(DDS *s, void *p) { (void)p; if (s->locked > 0) s->locked--; if (s == g_prim) g_dirty = 1; return 0; }
+          static U WINAPI dds_UpdateOverlay(DDS *s, const I *a, DDS *b, const I *c, U fl, void *fx) { (void)s; (void)a; (void)b; (void)c; (void)fl; (void)fx; return E_NOTIMPL_; }
+          static U WINAPI dds_UpdateOverlayDisplay(DDS *s, U fl) { (void)s; (void)fl; return E_NOTIMPL_; }
+          static U WINAPI dds_UpdateOverlayZOrder(DDS *s, U fl, DDS *o) { (void)s; (void)fl; (void)o; return E_NOTIMPL_; }
+          static U WINAPI dds_GetDDInterface(DDS *s, DDObj **out) { (void)s; g_dd2.ref++; if (out) *out = &g_dd2; return 0; }
+          static U WINAPI dds_PageLock(DDS *s, U fl) { (void)s; (void)fl; return 0; }
+          static U WINAPI dds_PageUnlock(DDS *s, U fl) { (void)s; (void)fl; return 0; }
+          static U WINAPI dds_SetSurfaceDesc(DDS *s, const U *d, U fl) { (void)s; (void)d; (void)fl; return E_NOTIMPL_; }
+
+          /* ---- IDirectDrawPalette ---- */
+          static U WINAPI ddp_QueryInterface(DDP *p, const U *iid, DDP **out) { (void)iid; p->ref++; *out = p; return 0; }
+          static U WINAPI ddp_AddRef(DDP *p) { return (U)++p->ref; }
+          static U WINAPI ddp_Release(DDP *p) { if (p->ref > 0) p->ref--; return (U)p->ref; }   /* tidak di-free: surface bisa masih menunjuk */
+          static U WINAPI ddp_GetCaps(DDP *p, U *caps) { (void)p; if (caps) *caps = 0x44; return 0; }
+          static U WINAPI ddp_GetEntries(DDP *p, U fl, U st, U n, U *e) { (void)fl; if (!e || st >= 256) return E_INVALIDARG_; if (st + n > 256) n = 256 - st; memcpy(e, p->ent + st, n * 4); return 0; }
+          static U WINAPI ddp_Initialize(DDP *p, void *dd, U fl, const U *e) { (void)dd; (void)fl; if (e) memcpy(p->ent, e, 256 * 4); return 0; }
+          static U WINAPI ddp_SetEntries(DDP *p, U fl, U st, U n, const U *e) {
+              (void)fl; if (!e || st >= 256) return E_INVALIDARG_; if (st + n > 256) n = 256 - st; memcpy(p->ent + st, e, n * 4); g_dirty = 1; return 0;
+          }
+          /* ---- IDirectDrawClipper (clip list diabaikan; blt hanya di-clip ke batas surface) ---- */
+          static U WINAPI ddc_QueryInterface(DDC *c, const U *iid, DDC **out) { (void)iid; c->ref++; *out = c; return 0; }
+          static U WINAPI ddc_AddRef(DDC *c) { return (U)++c->ref; }
+          static U WINAPI ddc_Release(DDC *c) { if (c->ref > 0) c->ref--; return (U)c->ref; }
+          static U WINAPI ddc_GetClipList(DDC *c, const I *r, void *l, U *sz) { (void)c; (void)r; (void)l; if (sz) *sz = 0; return 0; }
+          static U WINAPI ddc_GetHWnd(DDC *c, U *h) { if (h) *h = c->hwnd; return 0; }
+          static U WINAPI ddc_Initialize(DDC *c, void *dd, U fl) { (void)c; (void)dd; (void)fl; return 0; }
+          static U WINAPI ddc_IsClipListChanged(DDC *c, U *ch) { (void)c; if (ch) *ch = 0; return 0; }
+          static U WINAPI ddc_SetClipList(DDC *c, void *l, U fl) { (void)c; (void)l; (void)fl; return 0; }
+          static U WINAPI ddc_SetHWnd(DDC *c, U fl, U h) { (void)fl; c->hwnd = h; return 0; }
+
+          /* ------------------------------------------------------------------ */
+          /* IDirectDraw / IDirectDraw2                                           */
+          /* ------------------------------------------------------------------ */
+          static int g_bpp_forced;
           static U WINAPI dd_QueryInterface(DDObj *self, const U *iid, DDObj **out) {
               (void)self; DDL("QueryInterface %08x-%08x-%08x-%08x\n", iid[0], iid[1], iid[2], iid[3]);
               if (iid[0] == 0xB3A6F3E0u) { g_dd2.ref++; *out = &g_dd2; return 0; }
               if (iid[0] == 0x6C14DB80u || iid[0] == 0) { g_dd1.ref++; *out = &g_dd1; return 0; }
-              *out = NULL; return 0x80004002u;
+              *out = NULL; return E_NOIFACE_;
           }
-          static U WINAPI dd_AddRef(DDObj *s) { return ++s->ref; }
-          static U WINAPI dd_Release(DDObj *s) { return s->ref > 0 ? --s->ref : 0; }
+          static U WINAPI dd_AddRef(DDObj *s) { return (U)++s->ref; }
+          static U WINAPI dd_Release(DDObj *s) { return (U)(s->ref > 0 ? --s->ref : 0); }
           static U WINAPI dd_Compact(U s) { (void)s; return 0; }
-          static U WINAPI dd_CreateClipper(U s, U f, U *out, U o) { (void)s;(void)o; DDL("CreateClipper(%u) -> belum ada\n", f); if (out) *out = 0; return E_NOTIMPL_; }
-          static U WINAPI dd_CreatePalette(U s, U f, void *e, U *out, U o) { (void)s;(void)e;(void)o; DDL("CreatePalette(0x%x) -> belum ada\n", f); if (out) *out = 0; return E_NOTIMPL_; }
-          static U WINAPI dd_CreateSurface(U s, const U *d, U *out, U o) {
-              (void)s;(void)o;
-              U w = d[3] ? d[3] : 640, h = d[2] ? d[2] : 480;
-              U caps = d[26]; U backbuf_count = d[5];
-              DDL("CreateSurface size=%u flags=0x%x %ux%u backbuf=%u caps=0x%x\n", d[0], d[1], w, h, backbuf_count, caps);
-              DDL("  pixelformat flags=0x%x bpp=%u R=%08x G=%08x B=%08x A=%08x\n", d[19], d[21], d[22], d[23], d[24], d[25]);
-          #ifdef CAN_EXEC
-              int is_primary = (caps & DDSCAPS_PRIMARYSURFACE) ? 1 : 0;
-              DDSurf *surf = ddsurf_alloc(w, h, is_primary);
-              if (is_primary && backbuf_count > 0) {
-                  surf->attached_back = ddsurf_alloc(w, h, 0);
-                  DDL("  -> primary %ux%u + back buffer dibuat (M2)\n", w, h);
-              } else {
-                  DDL("  -> surface %ux%u dibuat (M2)\n", w, h);
+          static U WINAPI dd_CreateClipper(U s, U f, DDC **out, U o) {
+              (void)s; (void)o; DDV("CreateClipper(%u)\n", f);
+              DDC *c = calloc(1, sizeof *c); if (!c) return E_NOMEM_;
+              c->vt = g_ddc_vt; c->ref = 1; *out = c; return 0;
+          }
+          static U WINAPI dd_CreatePalette(U s, U f, const U *e, DDP **out, U o) {
+              (void)s; (void)o;
+              DDP *p = calloc(1, sizeof *p); if (!p) return E_NOMEM_;
+              p->vt = g_ddp_vt; p->ref = 1;
+              U n = (f & 1) ? 16 : (f & 0x100) ? 2 : (f & 0x200) ? 4 : 256;
+              for (U i = 0; i < 256; i++) p->ent[i] = i * 0x010101u;
+              if (e) memcpy(p->ent, e, n * 4);
+              DDL("CreatePalette(flags=0x%x, %u entri) -> %p\n", f, n, (void *)p);
+              *out = p; return 0;
+          }
+          static U WINAPI dd_CreateSurface(U self, const U *d, DDS **out, U outer) {
+              (void)self; (void)outer;
+              if (!d || !out || d[0] < 108) return E_INVALIDARG_;
+              U fl = d[1], caps = (fl & 1) ? d[26] : 0;
+              int w = (fl & 4) ? (int)d[3] : 0, h = (fl & 2) ? (int)d[2] : 0;
+              int primary = (caps & 0x200) != 0;
+              int bpp = g_dm_bpp; U rm, gm, bm, am = 0, pff = 0x40;
+              fmt_display(bpp, &rm, &gm, &bm);
+              if (primary) { w = g_dm_w; h = g_dm_h; }
+              else if (fl & 0x1000) { /* DDSD_PIXELFORMAT eksplisit */
+                  U pf = d[19];
+                  if (pf & 0x4) { DDL("CreateSurface ditolak: format FOURCC (0x%x)\n", d[20]); *out = NULL; return E_FAIL_; }
+                  if (pf & 0x20) { bpp = 8; rm = gm = bm = 0; pff = 0x20; }
+                  else if (pf & 0x40) {
+                      bpp = (int)d[21]; rm = d[22]; gm = d[23]; bm = d[24]; am = (pf & 1) ? d[25] : 0; pff = 0x40u | (am ? 1u : 0u);
+                      if (bpp != 16 && bpp != 24 && bpp != 32) { DDL("CreateSurface ditolak: RGB %dbpp\n", bpp); *out = NULL; return E_FAIL_; }
+                  } else { DDL("CreateSurface ditolak: pixelformat flags=0x%x\n", pf); *out = NULL; return E_FAIL_; }
               }
-              if (out) *out = (U)(uintptr_t)surf;
+              if (w <= 0 || h <= 0 || w > 8192 || h > 8192) { DDL("CreateSurface ditolak: ukuran %dx%d (flags=0x%x caps=0x%x)\n", w, h, fl, caps); *out = NULL; return E_INVALIDARG_; }
+              DDS *s = dds_new(w, h, bpp, rm, gm, bm, am, pff);
+              if (!s) { *out = NULL; return E_NOMEM_; }
+              s->caps = caps; s->primary = primary;
+              if (fl & 0x10000) { s->cks = 1; s->sk0 = d[16]; s->sk1 = d[17]; }
+              if (fl & 0x4000)  { s->ckd = 1; s->dk0 = d[12]; s->dk1 = d[13]; }
+              if (primary) {
+                  g_prim = s; gfx_open(w, h, bpp);
+                  if ((fl & 0x20) && d[5] > 0) {
+                      DDS *b = dds_new(w, h, bpp, rm, gm, bm, am, pff);
+                      if (b) { b->caps = 0x4u | 0x8u; b->front = s; s->back = b; }
+                  }
+              }
+              DDL("CreateSurface %s %dx%d %dbpp caps=0x%x flags=0x%x key=%d%s -> %p\n", primary ? "PRIMARY" : "offscreen", w, h, bpp, caps, fl,
+                  s->cks, s->back ? " +backbuffer" : "", (void *)s);
+              *out = s; return 0;
+          }
+          static U WINAPI dd_DuplicateSurface(U s, DDS *a, DDS **out) {
+              (void)s; if (!s_ok(a)) { if (out) *out = NULL; return DDERR_SURFACELOST_; }
+              DDS *n = dds_new(a->w, a->h, a->bpp, a->rm, a->gm, a->bm, a->am, a->pff); if (!n) return E_NOMEM_;
+              memcpy(n->pix, a->pix, (size_t)a->pitch * a->h); n->caps = a->caps & ~0x200u; *out = n; return 0;
+          }
+          typedef U (WINAPI *EnumModeCb)(U *desc, void *ctx);
+          static U WINAPI dd_EnumDisplayModes(U s, U f, const void *dsc, void *ctx, EnumModeCb cb) {
+              (void)s; (void)dsc;
+              static const int res[][2] = { {640, 480}, {800, 600}, {1024, 768} };
+              int n = 0;
+              for (int r = 0; r < 3 && cb; r++)
+                  for (int b = 16; b <= 32; b += 16) {
+                      if (g_bpp_forced && b != g_dm_bpp) continue;
+                      U d[27]; memset(d, 0, sizeof d);
+                      d[0] = 108; d[1] = 0x2u | 0x4u | 0x8u | 0x1000u | 0x40000u; d[2] = (U)res[r][1]; d[3] = (U)res[r][0];
+                      d[4] = (U)(res[r][0] * b / 8); d[6] = 60;
+                      d[18] = 32; d[19] = 0x40; d[21] = (U)b; fmt_display(b, &d[22], &d[23], &d[24]);
+                      n++;
+                      if (!cb(d, ctx)) return 0;
+                  }
+              DDL("EnumDisplayModes(0x%x): %d mode dilaporkan ke game\n", f, n);
               return 0;
-          #else
-              DDL("  -> dry-run, tidak dibuat sungguhan\n"); if (out) *out = 0; return E_NOTIMPL_;
-          #endif
           }
-          static U WINAPI dd_DuplicateSurface(U s, U a, U *out) { (void)s;(void)a; if (out) *out = 0; return E_NOTIMPL_; }
-          static U WINAPI dd_EnumDisplayModes(U s, U f, const void *d, void *ctx, U cb) { (void)s;(void)d;(void)ctx;(void)cb; DDL("EnumDisplayModes(0x%x)\n", f); return 0; }
-          static U WINAPI dd_EnumSurfaces(U s, U f, const void *d, void *ctx, U cb) { (void)s;(void)f;(void)d;(void)ctx;(void)cb; return 0; }
+          static U WINAPI dd_EnumSurfaces(U s, U f, const void *d, void *ctx, void *cb) { (void)s; (void)f; (void)d; (void)ctx; (void)cb; return 0; }
           static U WINAPI dd_FlipToGDISurface(U s) { (void)s; return 0; }
-          static U WINAPI dd_GetCaps(U s, U *drv, U *hel) { (void)s; for (int i = 0; i < 2; i++) { U *c = i ? hel : drv; if (c && c[0] > 4 && c[0] <= 380) memset(c + 1, 0, c[0] - 4); } DDL("GetCaps\n"); return 0; }
-          static U WINAPI dd_GetDisplayMode(U s, U *d) {
-              (void)s; U size = d[0] ? d[0] : 108; if (size > 124) size = 108; memset(d, 0, size); d[0] = size;
-              d[1] = 0x100E; d[2] = 480; d[3] = 640; d[4] = 2560; d[18] = 32; d[19] = 0x40; d[21] = 32; d[22] = 0xFF0000; d[23] = 0xFF00; d[24] = 0xFF;
-              DDL("GetDisplayMode -> 640x480x32\n"); return 0;
+          static U WINAPI dd_GetCaps(U s, U *drv, U *hel) {
+              (void)s;
+              for (int i = 0; i < 2; i++) {
+                  U *c = i ? hel : drv; if (!c) continue;
+                  U sz = c[0]; if (sz > 4 && sz <= 380) memset(c + 1, 0, sz - 4);
+                  if (sz >= 68) { c[1] = 0x40u | 0x200u | 0x400u | 0x4000u | 0x04000000u | 0x08000000u | 0x80000000u; c[3] = 0x201u; c[15] = 64u << 20; c[16] = 64u << 20; }
+              }
+              DDL("GetCaps\n"); return 0;
           }
-          static U WINAPI dd_GetFourCCCodes(U s, U *n, U *c) { (void)s;(void)c; if (n) *n = 0; return 0; }
-          static U WINAPI dd_GetGDISurface(U s, U *out) { (void)s; if (out) *out = 0; return E_NOTIMPL_; }
+          static U WINAPI dd_GetDisplayMode(U s, U *d) {
+              (void)s; memset(d, 0, 108); d[0] = 108;
+              d[1] = 0x2u | 0x4u | 0x8u | 0x1000u | 0x40000u; d[2] = (U)g_dm_h; d[3] = (U)g_dm_w; d[4] = (U)(g_dm_w * g_dm_bpp / 8); d[6] = 60;
+              d[18] = 32; d[19] = 0x40; d[21] = (U)g_dm_bpp; fmt_display(g_dm_bpp, &d[22], &d[23], &d[24]);
+              DDL("GetDisplayMode -> %dx%dx%d\n", g_dm_w, g_dm_h, g_dm_bpp); return 0;
+          }
+          static U WINAPI dd_GetFourCCCodes(U s, U *n, U *c) { (void)s; (void)c; if (n) *n = 0; return 0; }
+          static U WINAPI dd_GetGDISurface(U s, DDS **out) { (void)s; if (g_prim && !g_prim->dead) { g_prim->ref++; *out = g_prim; return 0; } *out = NULL; return E_FAIL_; }
           static U WINAPI dd_GetMonitorFrequency(U s, U *f) { (void)s; if (f) *f = 60; return 0; }
-          static U WINAPI dd_GetScanLine(U s, U *l) { (void)s; if (l) *l = 0; return 0; }
-          static U WINAPI dd_GetVerticalBlankStatus(U s, U *b) { (void)s; if (b) *b = 0; return 0; }
-          static U WINAPI dd_Initialize(U s, void *g) { (void)s;(void)g; return 0; }
+          static U WINAPI dd_GetScanLine(U s, U *l) {
+              (void)s;
+              /* Scanline simulasi: bergerak 0..g_dm_h tiap ~16.67ms (60Hz), berbasis waktu nyata
+                 (ms_now, CLOCK_MONOTONIC) - BUKAN statis, supaya game yang nge-poll GetScanLine
+                 sambil menunggu baris tertentu (sinkronisasi v-sync manual gaya DirectDraw lama)
+                 tidak terjebak busy-loop selamanya menunggu nilai yang tidak pernah berubah. */
+              U total = g_dm_h > 0 ? (U)g_dm_h : 600;
+              U period_ms = 1000u / 60u; /* ~16ms per frame penuh */
+              U t = ms_now() % (period_ms ? period_ms : 1);
+              if (l) *l = (U)(((uint64_t)t * total) / (period_ms ? period_ms : 1));
+              return 0;
+          }
+          static U WINAPI dd_GetVerticalBlankStatus(U s, U *b) {
+              (void)s;
+              /* "Dalam vertical blank" selama ~10% terakhir tiap siklus 60Hz - progresif spt
+                 GetScanLine di atas, supaya game yang menunggu status ini berubah tidak macet. */
+              U period_ms = 1000u / 60u;
+              U t = ms_now() % (period_ms ? period_ms : 1);
+              if (b) *b = (t * 10u >= period_ms * 9u) ? 1u : 0u;
+              return 0;
+          }
+          static U WINAPI dd_Initialize(U s, void *g) { (void)s; (void)g; return 0; }
           static U WINAPI dd_RestoreDisplayMode(U s) { (void)s; DDL("RestoreDisplayMode\n"); return 0; }
           static U WINAPI dd_SetCooperativeLevel(U s, U h, U f) { (void)s; DDL("SetCooperativeLevel hwnd=%08x flags=0x%x\n", h, f); return 0; }
-          static U WINAPI dd1_SetDisplayMode(U s, U w, U h, U bpp) { (void)s; DDL("SetDisplayMode %ux%ux%u\n", w, h, bpp); return 0; }
-          static U WINAPI dd2_SetDisplayMode(U s, U w, U h, U bpp, U hz, U f) { (void)s; DDL("SetDisplayMode %ux%ux%u %uHz flags=%u\n", w, h, bpp, hz, f); return 0; }
-          static U WINAPI dd_WaitForVerticalBlank(U s, U f, U ev) { (void)s;(void)f;(void)ev; usleep(1000); return 0; }
-          static U WINAPI dd_GetAvailableVidMem(U s, void *caps, U *total, U *fr) { (void)s;(void)caps; if (total) *total = 16u << 20; if (fr) *fr = 16u << 20; return 0; }
-          static void *trace_or_raw(const char *name, void *fn);
+          static U set_mode(U w, U h, U bpp) {
+              if (bpp == 8) { DDL("SetDisplayMode 8bpp ditolak\n"); return E_FAIL_; }
+              if (w && h) { g_dm_w = (int)w; g_dm_h = (int)h; }
+              if (!g_bpp_forced && (bpp == 16 || bpp == 24 || bpp == 32)) g_dm_bpp = bpp == 16 ? 16 : 32;
+              DDL("SetDisplayMode %ux%ux%u -> dipakai %dx%dx%d\n", w, h, bpp, g_dm_w, g_dm_h, g_dm_bpp);
+              return 0;
+          }
+          static U WINAPI dd1_SetDisplayMode(U s, U w, U h, U bpp) { (void)s; return set_mode(w, h, bpp); }
+          static U WINAPI dd2_SetDisplayMode(U s, U w, U h, U bpp, U hz, U f) { (void)s; (void)hz; (void)f; return set_mode(w, h, bpp); }
+          static U WINAPI dd_WaitForVerticalBlank(U s, U f, U ev) {
+              (void)s; (void)f; (void)ev;
+              static U last; U now = ms_now(); I wait = 16 - (I)(now - last);
+              gfx_service();
+              if (wait > 0 && wait <= 16) usleep((useconds_t)wait * 1000u);
+              last = ms_now(); return 0;
+          }
+          static U WINAPI dd_GetAvailableVidMem(U s, void *caps, U *total, U *fr) { (void)s; (void)caps; if (total) *total = 64u << 20; if (fr) *fr = 64u << 20; return 0; }
+
           static void dd_build(void) {
+              static int built; if (built) return; built = 1;
+              g_ddlog = getenv("FF2_DDLOG") != NULL;
+              { const char *e = getenv("FF2_BPP"); int b = e ? atoi(e) : 0; if (b == 16 || b == 32) { g_dm_bpp = b; g_bpp_forced = 1; DDL("FF2_BPP=%d: hanya mode %dbpp yang dilaporkan\n", b, b); } }
+              int k = 0;
+          #define SV(n) g_dds_vt[k++] = trace_or_raw("IDirectDrawSurface::" #n, (void *)dds_##n)
+              SV(QueryInterface); SV(AddRef); SV(Release); SV(AddAttachedSurface); SV(AddOverlayDirtyRect); SV(Blt); SV(BltBatch); SV(BltFast);
+              SV(DeleteAttachedSurface); SV(EnumAttachedSurfaces); SV(EnumOverlayZOrders); SV(Flip); SV(GetAttachedSurface); SV(GetBltStatus);
+              SV(GetCaps); SV(GetClipper); SV(GetColorKey); SV(GetDC); SV(GetFlipStatus); SV(GetOverlayPosition); SV(GetPalette); SV(GetPixelFormat);
+              SV(GetSurfaceDesc); SV(Initialize); SV(IsLost); SV(Lock); SV(ReleaseDC); SV(Restore); SV(SetClipper); SV(SetColorKey);
+              SV(SetOverlayPosition); SV(SetPalette); SV(Unlock); SV(UpdateOverlay); SV(UpdateOverlayDisplay); SV(UpdateOverlayZOrder);
+              SV(GetDDInterface); SV(PageLock); SV(PageUnlock); SV(SetSurfaceDesc);
+          #undef SV
+              k = 0;
+          #define PV(n) g_ddp_vt[k++] = trace_or_raw("IDirectDrawPalette::" #n, (void *)ddp_##n)
+              PV(QueryInterface); PV(AddRef); PV(Release); PV(GetCaps); PV(GetEntries); PV(Initialize); PV(SetEntries);
+          #undef PV
+              k = 0;
+          #define CV(n) g_ddc_vt[k++] = trace_or_raw("IDirectDrawClipper::" #n, (void *)ddc_##n)
+              CV(QueryInterface); CV(AddRef); CV(Release); CV(GetClipList); CV(GetHWnd); CV(Initialize); CV(IsClipListChanged); CV(SetClipList); CV(SetHWnd);
+          #undef CV
           #define M(n) { "IDirectDraw::" #n, (void *)dd_##n }
               static const struct { const char *n; void *f; } m[23] = {
                   M(QueryInterface), M(AddRef), M(Release), M(Compact), M(CreateClipper), M(CreatePalette), M(CreateSurface),
@@ -1158,7 +1607,7 @@ jobs:
               g_dd2_vt[23] = trace_or_raw("IDirectDraw2::GetAvailableVidMem", (void *)dd_GetAvailableVidMem);
           }
           static U WINAPI w_DirectDrawCreate(const void *guid, DDObj **out, void *outer) {
-              (void)outer; DDL("DirectDrawCreate(guid=%p)\n", guid); dd_build(); g_dd1.ref = 1; *out = &g_dd1; return 0;
+              (void)outer; dd_build(); DDL("DirectDrawCreate(guid=%p)\n", guid); g_dd1.ref = 1; *out = &g_dd1; return 0;
           }
 
           /* ------------------------------------------------------------------ */
@@ -1250,7 +1699,7 @@ jobs:
               fprintf(stderr, "\n[ll] ===== RINGKASAN PANGGILAN (nama: jumlah) =====\n");
               int unused = 0;
               for (int i = 0; i < g_ntc; i++) { if (g_tc[i].n) fprintf(stderr, "[ll]   %-48s %u\n", g_tc[i].name, g_tc[i].n); else unused++; }
-              fprintf(stderr, "[ll]   (%d fungsi lain tidak pernah dipanggil)\n", unused); fflush(NULL);
+              fprintf(stderr, "[ll]   (%d fungsi lain tidak pernah dipanggil)\n", unused); dd_stats(); fflush(NULL);
           }
           #ifdef CAN_EXEC
           /* sp menunjuk: [0]=eflags, [1..8]=pushad, [9]=alamat balik, [10..]=argumen */
@@ -1280,12 +1729,12 @@ jobs:
               pthread_mutex_unlock(&g_tcm);
               return s;
           }
-          /* M1 belum punya layar/kontrol: keluar sendiri setelah LL_SECONDS (default 45). */
+          /* Keluar sendiri setelah LL_SECONDS (default 60, supaya log selalu keluar). LL_SECONDS=0 = tanpa batas. */
           static void *watchdog(void *a) {
-              (void)a; const char *e = getenv("LL_SECONDS"); int lim = e ? atoi(e) : 45; if (lim <= 0) return NULL;
+              (void)a; const char *e = getenv("LL_SECONDS"); int lim = e ? atoi(e) : 60; if (lim <= 0) return NULL;
               for (int t = 5; ; t += 5) {
                   sleep(5); unsigned long total = 0; for (int i = 0; i < g_ntc; i++) total += g_tc[i].n;
-                  fprintf(stderr, "[ll] detik %d: total panggilan %lu\n", t, total); fflush(NULL);
+                  fprintf(stderr, "[ll] detik %d: total panggilan %lu, frame tampil %u\n", t, total, g_ds.present); fflush(NULL);
                   if (t >= lim) { fprintf(stderr, "[ll] batas %d detik tercapai, keluar\n", lim); trace_dump(); _exit(0); }
               }
           }
@@ -1455,6 +1904,7 @@ jobs:
 
           int main(int argc, char **argv) {
               int i = 1; const char *root = NULL; int dry = 0;
+              g_main_tid = (int)syscall(SYS_gettid);
               if (getenv("LL_TRACE")) g_trace = 1;
               for (; i < argc && !strncmp(argv[i], "--", 2); i++) {
                   if (!strcmp(argv[i], "--trace")) g_trace = 1;
@@ -1534,19 +1984,10 @@ jobs:
           gcc -m32 -DDRYRUN -O1 -o ff2_loader_dry src/ff2_loader.c -lpthread
           echo "Compile OK (mode DRYRUN)"
 
-      - name: Cek apakah ada FeedingFrenzyTwo.exe utk dites (opsional)
-        run: |
-          if [ -f "ff2/FeedingFrenzyTwo.exe" ]; then
-            echo "Ketemu ff2/FeedingFrenzyTwo.exe, jalankan --dry terhadap exe asli..."
-            ./ff2_loader --dry --trace ff2/FeedingFrenzyTwo.exe || true
-          else
-            echo "Tidak ada ff2/FeedingFrenzyTwo.exe di repo - compile sukses sudah sinyal penting."
-          fi
-
       - name: Upload binary hasil compile
         uses: actions/upload-artifact@v4
         with:
-          name: ff2-loader-m2-v2-binary
+          name: ff2-loader-scanline-fix-binary
           path: |
             ff2_loader
             ff2_loader_dry
@@ -1554,8 +1995,8 @@ jobs:
 
       - name: Summary
         run: |
-          echo "## Hasil build FF2 loader M2 v2 (fix compile)" >> "$GITHUB_STEP_SUMMARY"
+          echo "## FF2 loader - fix GetScanLine progresif" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "Perbaikan: forward declaration trace_or_raw ditambahkan sebelum" >> "$GITHUB_STEP_SUMMARY"
-          echo "ddsurf_build() supaya tidak konflik tipe dgn deklarasi implisit." >> "$GITHUB_STEP_SUMMARY"
-          echo "Test di device: box86 ./ff2_loader 'FeedingFrenzyTwo.exe'" >> "$GITHUB_STEP_SUMMARY"
+          echo "GetScanLine & GetVerticalBlankStatus sekarang progresif (berbasis waktu," >> "$GITHUB_STEP_SUMMARY"
+          echo "bukan statis 0) - target: game lolos dari busy-loop polling scanline." >> "$GITHUB_STEP_SUMMARY"
+          echo "Test di device: jalankan ulang script .sh biasa dgn ff2_loader baru ini." >> "$GITHUB_STEP_SUMMARY"
