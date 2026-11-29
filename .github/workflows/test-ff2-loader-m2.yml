@@ -1,23 +1,21 @@
-name: FF2 loader M2 (DirectDrawSurface + SDL2 render) - compile + dry-run
+name: FF2 loader M2 v2 (fix trace_or_raw forward decl) - compile + dry-run
 
-# M2: lanjutan dari M1 (ff2_loader.c). Menambahkan:
-# - SDL2 window + renderer sungguhan (dibuat saat ShowWindow pertama kali
-#   menampilkan window dgn ukuran > 0, terhubung ke window Win32 "virtual"
-#   yang sudah ada di M1 tanpa mengubah logic-nya)
-# - IDirectDrawSurface sungguhan: buffer piksel RAM + Lock/Unlock/Blt/Flip
-#   yang benar2 menyalin & menampilkan piksel (bukan placeholder E_NOTIMPL_)
-# - PENTING: vtable IDirectDrawSurface memakai urutan method RESMI dari
-#   header ddraw.h asli (36 slot: 3 IUnknown + 29 metode utama + Unlock +
-#   3 Update* di akhir) - vtable C++ itu array pointer berurutan berdasar
-#   posisi deklarasi class, BUKAN berdasar nama, jadi urutan harus presisi
-#   atau game akan memanggil fungsi yang salah lewat index yang salah.
+# M2 v2: perbaikan bug compile dari v1 - ddsurf_build() memanggil
+# trace_or_raw() SEBELUM forward declaration-nya muncul di file (forward
+# decl itu ditaruh tepat sebelum dd_build(), posisinya di belakang blok
+# ddsurf_build() yang baru ditambahkan). Tanpa forward decl, compiler C
+# menebak signature implisit 'int()', lalu konflik dgn definisi asli
+# 'void *(const char*, void*)' yang muncul belakangan -> compile error.
+# Fix: tambah forward declaration sendiri tepat sebelum ddsurf_build().
+#
+# Isi M2 (tidak berubah dari v1): SDL2 window+renderer sungguhan +
+# IDirectDrawSurface lengkap (36 slot vtable sesuai urutan resmi ddraw.h)
+# dgn Lock/Unlock/Blt/Flip yang benar2 menampilkan piksel.
 #
 # Cara pakai:
-# 1. Commit file ini sebagai .github/workflows/test-ff2-loader-m2.yml
+# 1. Commit file ini sebagai .github/workflows/test-ff2-loader-m2-v2.yml
 # 2. Pastikan ff2/FeedingFrenzyTwo.exe ada di repo (opsional, utk cek --dry)
 # 3. Run workflow manual lewat tab Actions.
-# 4. Unduh artifact, pindahkan ff2_loader ke device sejajar box86+FF2.saf+exe,
-#    jalankan lewat box86 seperti biasa.
 
 on:
   workflow_dispatch: {}
@@ -37,7 +35,7 @@ jobs:
           sudo apt-get update -o Acquire::Retries=2 -o Acquire::http::Timeout=15
           sudo apt-get install -y gcc-multilib g++-multilib libsdl2-dev:i386 pkg-config
 
-      - name: "Tulis source ff2_loader.c (M2: +DirectDrawSurface via SDL2)"
+      - name: "Tulis source ff2_loader.c (M2 v2: fix trace_or_raw)"
         run: |
           mkdir -p src
           cat > src/ff2_loader.c <<'FF2_LOADER_EOF'
@@ -1055,6 +1053,7 @@ jobs:
           static U WINAPI ddsurf_UpdateOverlayDisplay(DDSurf *s, U fl) { (void)s;(void)fl; return E_NOTIMPL_; }
           static U WINAPI ddsurf_UpdateOverlayZOrder(DDSurf *s, U fl, DDSurf *ref) { (void)s;(void)fl;(void)ref; return E_NOTIMPL_; }
 
+          static void *trace_or_raw(const char *name, void *fn); /* forward decl - dipakai sebelum definisi aslinya muncul di bawah */
           static void ddsurf_build(void) {
               if (g_ddsurf_built) return; g_ddsurf_built = 1;
               /* Urutan vtable HARUS sama persis dengan layout resmi IDirectDrawSurface
@@ -1547,7 +1546,7 @@ jobs:
       - name: Upload binary hasil compile
         uses: actions/upload-artifact@v4
         with:
-          name: ff2-loader-m2-binary
+          name: ff2-loader-m2-v2-binary
           path: |
             ff2_loader
             ff2_loader_dry
@@ -1555,9 +1554,8 @@ jobs:
 
       - name: Summary
         run: |
-          echo "## Hasil build FF2 loader M2" >> "$GITHUB_STEP_SUMMARY"
+          echo "## Hasil build FF2 loader M2 v2 (fix compile)" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
-          echo "M2 menambahkan window SDL2 sungguhan + IDirectDrawSurface" >> "$GITHUB_STEP_SUMMARY"
-          echo "(Lock/Unlock/Blt/Flip) yang benar2 menampilkan piksel." >> "$GITHUB_STEP_SUMMARY"
+          echo "Perbaikan: forward declaration trace_or_raw ditambahkan sebelum" >> "$GITHUB_STEP_SUMMARY"
+          echo "ddsurf_build() supaya tidak konflik tipe dgn deklarasi implisit." >> "$GITHUB_STEP_SUMMARY"
           echo "Test di device: box86 ./ff2_loader 'FeedingFrenzyTwo.exe'" >> "$GITHUB_STEP_SUMMARY"
-          echo "(root folder otomatis dari lokasi exe, sama spt Luxor3)." >> "$GITHUB_STEP_SUMMARY"
