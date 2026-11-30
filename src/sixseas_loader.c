@@ -927,6 +927,7 @@ static int dev_state(int s, U *a, ComTrace *self, U *r) {
     return 0;
 }
 
+#ifdef CAN_EXEC
 /* ================================================================== */
 /* BACKEND RENDER GLES2 - v3: SEBELUMNYA state D3D8 (transform, render  */
 /* state, stream source, texture slot) sudah lengkap direkam (lihat     */
@@ -1082,6 +1083,9 @@ static void gl_draw(U fvf, U start_vtx, U vtx_count, const uint16_t *idx, U idx_
 
 
 
+
+#endif /* CAN_EXEC */
+
 /* ---- v2: log ringkas. Detail per panggilan hanya utk 3 frame pertama; sesudah
    itu hanya nilai BARU ([d3d8-new]) + hitungan berkala ([d3d8-stat]). ---- */
 #define D3D_VERBOSE_FRAMES 3
@@ -1222,7 +1226,11 @@ static U CDECL_ tdispatch(TCtx *cx, U *a) {
         case 60: if (a[2]) *(void **)(uintptr_t)a[2] = NULL; return 0;           /* GetTexture */
         case 75: if (a[3]) *(U *)(uintptr_t)a[3] = 1; return 0;                  /* CreateVertexShader handle */
         case 87: if (a[2]) *(U *)(uintptr_t)a[2] = 1; return 0;                  /* CreatePixelShader handle */
-        /* ---- v3: render NYATA lewat GLES2 (sebelumnya semua ini no-op) ---- */
+        /* ---- v3: render NYATA lewat GLES2 (sebelumnya semua ini no-op). Dibungkus
+           blok CAN_EXEC supaya mode DRYRUN (-DDRYRUN, tanpa include GLES2/gl2.h)
+           tetap bisa dikompilasi - DRYRUN hanya perlu parsing PE/import, tidak perlu
+           render nyata sama sekali. ---- */
+#ifdef CAN_EXEC
         case 34: gles2_init(); g_scene_active = 1; return 0;                     /* BeginScene */
         case 35: g_scene_active = 0; return 0;                                  /* EndScene */
         case 36: {                                                              /* Clear */
@@ -1240,6 +1248,7 @@ static U CDECL_ tdispatch(TCtx *cx, U *a) {
             ComTrace *vb = (ComTrace *)g_stream[0]; U fvf = vb ? vb->fmt : 0x112;
             if (g_ib) { ComTrace *ib = (ComTrace *)g_ib; if (ib->mem) gl_draw(fvf, 0, 0, (const uint16_t *)ib->mem + startidx + g_ibbase, primcnt * 3); }
             return 0; }
+#endif /* CAN_EXEC */
         }
         return 0; }
     case K_TEX: {
