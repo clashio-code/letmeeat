@@ -826,7 +826,11 @@ static ComTrace *tobj_new(int kind, U w, U h, U len) {
     c->lpVtbl = vt_get(kind); c->kind = kind; c->refcount = 1; c->w = w; c->h = h; c->len = len;
     return c;
 }
-static void out_obj(U p, int kind, U w, U h, U len) { if (p) *(void **)(uintptr_t)p = tobj_new(kind, w, h, len); }
+static void out_obj(U p, int kind, U w, U h, U len) {
+    if (!p) return;
+    fprintf(stderr, "[sl][d3d8-trace]   alokasi objek %s %ux%u len=%u\n", kind_name[kind], w, h, len);
+    *(void **)(uintptr_t)p = tobj_new(kind, w, h, len);
+}
 static void *obj_mem(ComTrace *c, U bytes) { if (!c->mem) c->mem = calloc(1, bytes ? bytes : 16); return c->mem; }
 
 /* dipanggil dari thunk (cdecl): a[0]=this, a[1..]=argumen asli game */
@@ -859,7 +863,8 @@ static U CDECL_ tdispatch(TCtx *cx, U *a) {
             U *pp = (U *)(uintptr_t)a[5];
             if (pp) fprintf(stderr, "[sl][d3d8-trace]   PresentParams: %ux%u fmt=%u nBB=%u msaa=%u swap=%u hwnd=%08x windowed=%u zbuf=%u zfmt=%u flags=%08x\n",
                             pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], pp[6], pp[7], pp[8], pp[9], pp[10]);
-            if (!g_dev_obj) g_dev_obj = tobj_new(K_DEV, pp ? pp[0] : 640, pp ? pp[1] : 480, 0);
+            if (pp) { g_dev_obj->w = pp[0]; g_dev_obj->h = pp[1]; }
+            fprintf(stderr, "[sl][d3d8-trace]   CreateDevice -> D3D_OK, device=%p\n", (void *)g_dev_obj);
             if (a[6]) *(void **)(uintptr_t)a[6] = g_dev_obj;
             return 0; }
         }
@@ -970,7 +975,15 @@ static void *make_call_trace(const char *name, void *real) {
 
 static void *WINAPI d3d8_Create(U ver) {
     TR("Direct3DCreate8(%u) -> objek trace (bukan render sungguhan)\n", ver);
-    if (!g_d3d_obj) g_d3d_obj = tobj_new(K_D3D, 0, 0, 0);
+    if (!g_d3d_obj) {
+        /* bangun SEMUA vtable + thunk di awal (sebelum thunk mana pun dieksekusi) dan
+           alokasikan objek device sekarang: hindari menulis kode ke halaman RWX yang
+           sedang dieksekusi (box86 dynarec) & hindari malloc dari dalam thunk. */
+        for (int k = 0; k < K_COUNT; k++) vt_get(k);
+        g_d3d_obj = tobj_new(K_D3D, 0, 0, 0);
+        g_dev_obj = tobj_new(K_DEV, 640, 480, 0);
+        fprintf(stderr, "[sl][d3d8-trace] siap: thunk=%zu byte, d3d=%p dev=%p\n", (size_t)g_thunk_used, (void *)g_d3d_obj, (void *)g_dev_obj);
+    }
     return g_d3d_obj;
 }
 static void *WINAPI w_Direct3DCreate8(U ver) { return d3d8_Create(ver); }
