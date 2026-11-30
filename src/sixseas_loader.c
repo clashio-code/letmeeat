@@ -1130,6 +1130,7 @@ static void d3d_stat(void) {
 #ifdef CAN_EXEC
 static void input_pump(void);
 static U ms_now(void);
+static SDL_Window *g_win;
 #endif
 static void d3d_present(void) {
     g_frame++;
@@ -1436,7 +1437,7 @@ static int g_win_w = 640, g_win_h = 480;
 static int g_scr_w = 640, g_scr_h = 480;
 static U g_fake_hwnd = 0x00020000u;
 static U g_fake_hdc  = 0x00030000u;
-static SDL_Window  *g_win;
+/* g_win sudah dideklarasikan lebih awal (forward decl sebelum d3d_present) */
 static SDL_GLContext g_glctx;
 
 static U ms_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (U)(ts.tv_sec * 1000ull + ts.tv_nsec / 1000000); }
