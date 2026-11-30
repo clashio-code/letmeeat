@@ -736,7 +736,22 @@ static char *WINAPI w_PathAppendA(char *path, const char *more) {
 /* tidak ada gambar nyata yang tampil - itu diharapkan di tahap ini.       */
 /* ------------------------------------------------------------------ */
 #define D3D_MAXMETHODS 64
-typedef struct { void *vtbl[D3D_MAXMETHODS]; const char **names; int refcount; } ComTrace;
+/* PENTING: layout COM Win32 asli adalah DUA LAPIS - objek dimulai dengan
+   SATU pointer (lpVtbl) yang menunjuk ke array pointer fungsi (vtable),
+   BUKAN array fungsi langsung sbg field pertama objek. Game melakukan
+   "mov eax, [this]" (ambil lpVtbl) lalu "call [eax + N*4]" (ambil &method
+   dari situ). Versi awal loader ini salah taruh vtbl[] LANGSUNG sbg field
+   pertama ComTrace (tanpa lapis lpVtbl), sehingga "mov eax,[this]" malah
+   membaca ALAMAT FUNGSI method pertama (bukan pointer ke array), dan
+   "call [eax+N*4]" men-dereference kode sbg kalau itu array pointer ->
+   crash SIGSEGV di alamat acak begitu CreateDevice/method lain dipanggil.
+   Diperbaiki dgn menambah lapis lpVtbl terpisah (dialokasikan sendiri). */
+typedef struct ComTrace {
+    void **lpVtbl;        /* field PERTAMA: pointer ke array vtable (yg dialokasikan terpisah) */
+    void *vtbl_storage[D3D_MAXMETHODS]; /* array sungguhan berisi pointer fungsi, DITUNJUK oleh lpVtbl */
+    const char **names;
+    int refcount;
+} ComTrace;
 
 /* Nama method per vtable, URUTAN HARUS SESUAI ABI COM asli (lihat d3d8.h):
    IUnknown (3) lalu method interface spesifik. Dibuat generik + dicatat
@@ -786,11 +801,12 @@ static U WINAPI t_Release(ComTrace *self) { self->refcount--; trace_simple(self,
 
 static ComTrace *com_trace_new(const char **names) {
     ComTrace *c = calloc(1, sizeof *c);
+    c->lpVtbl = c->vtbl_storage; /* field pertama objek = pointer ke array vtable (lapis indirection COM yg benar) */
     c->names = names; c->refcount = 1;
-    for (int i = 0; i < D3D_MAXMETHODS; i++) c->vtbl[i] = (void *)(uintptr_t)trace_simple;
-    c->vtbl[0] = (void *)(uintptr_t)t_QueryInterface;
-    c->vtbl[1] = (void *)(uintptr_t)t_AddRef;
-    c->vtbl[2] = (void *)(uintptr_t)t_Release;
+    for (int i = 0; i < D3D_MAXMETHODS; i++) c->vtbl_storage[i] = (void *)(uintptr_t)trace_simple;
+    c->vtbl_storage[0] = (void *)(uintptr_t)t_QueryInterface;
+    c->vtbl_storage[1] = (void *)(uintptr_t)t_AddRef;
+    c->vtbl_storage[2] = (void *)(uintptr_t)t_Release;
     return c;
 }
 
@@ -812,7 +828,7 @@ static I WINAPI d3d8_CreateDevice(ComTrace *self, U adapter, U devtype, U hwnd, 
 static void *WINAPI d3d8_Create(U ver) {
     TR("Direct3DCreate8(%u) -> objek trace (bukan render sungguhan)\n", ver);
     ComTrace *d3d = com_trace_new(d3d8_iface_names);
-    d3d->vtbl[15] = (void *)(uintptr_t)d3d8_CreateDevice; /* CreateDevice */
+    d3d->vtbl_storage[15] = (void *)(uintptr_t)d3d8_CreateDevice; /* CreateDevice */
     return d3d;
 }
 static void *WINAPI w_Direct3DCreate8(U ver) { return d3d8_Create(ver); }
@@ -845,13 +861,13 @@ static I WINAPI didev_GetObjectInfo(ComTrace *self, void *out, U obj, U how) { (
 static ComTrace *g_di_keyboard;
 static ComTrace *didevice_new(void) {
     ComTrace *c = com_trace_new(didevice8_names);
-    c->vtbl[7] = (void *)(uintptr_t)didev_Acquire;
-    c->vtbl[8] = (void *)(uintptr_t)didev_Unacquire;
-    c->vtbl[9] = (void *)(uintptr_t)didev_GetDeviceState;
-    c->vtbl[11] = (void *)(uintptr_t)didev_SetDataFormat;
-    c->vtbl[12] = (void *)(uintptr_t)didev_SetEventNotification;
-    c->vtbl[13] = (void *)(uintptr_t)didev_SetCooperativeLevel;
-    c->vtbl[14] = (void *)(uintptr_t)didev_GetObjectInfo;
+    c->vtbl_storage[7] = (void *)(uintptr_t)didev_Acquire;
+    c->vtbl_storage[8] = (void *)(uintptr_t)didev_Unacquire;
+    c->vtbl_storage[9] = (void *)(uintptr_t)didev_GetDeviceState;
+    c->vtbl_storage[11] = (void *)(uintptr_t)didev_SetDataFormat;
+    c->vtbl_storage[12] = (void *)(uintptr_t)didev_SetEventNotification;
+    c->vtbl_storage[13] = (void *)(uintptr_t)didev_SetCooperativeLevel;
+    c->vtbl_storage[14] = (void *)(uintptr_t)didev_GetObjectInfo;
     return c;
 }
 static const char *di8_names[D3D_MAXMETHODS] = {
@@ -870,7 +886,7 @@ static ComTrace *g_di8;
 static I WINAPI w_DirectInput8Create(void *hinst, U version, void *riidltf, void **out, void *unk) {
     (void)hinst;(void)version;(void)riidltf;(void)unk;
     TR("DirectInput8Create -> objek stub (hanya keyboard)\n");
-    if (!g_di8) { g_di8 = com_trace_new(di8_names); g_di8->vtbl[3] = (void *)(uintptr_t)di8_CreateDevice; }
+    if (!g_di8) { g_di8 = com_trace_new(di8_names); g_di8->vtbl_storage[3] = (void *)(uintptr_t)di8_CreateDevice; }
     g_di8->refcount++;
     if (out) *out = g_di8;
     return 0; /* DI_OK */
