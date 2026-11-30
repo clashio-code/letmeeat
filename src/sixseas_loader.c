@@ -32,6 +32,10 @@
  *   - SHELL32: + SHCreateDirectoryExA, ShellExecuteA.
  *   - SHLWAPI: PathFileExistsA, PathAppendA (DLL baru, tidak ada di Luxor).
  *
+ * v2: shim OpenAL32/vorbisfile jadi cdecl (v1 salah stdcall -> crash saat init
+ * audio), ov_callbacks by value, OggVorbis_File bayangan, log D3D8 ringkas,
+ * Present diberi pacing + input, offset Buffer Lock / RECT LockRect dihormati.
+ *
  * Mode -DDRYRUN (atau build non-i386): hanya memetakan, parse import, lapor
  * fungsi mana yang sudah/belum ada shim-nya. Tidak menjalankan kode.
  *
@@ -749,6 +753,7 @@ typedef struct ComTrace {
     int refcount;
     int kind; U w, h, len; void *mem;   /* dipakai objek D3D8 (tekstur/surface/buffer) */
     void *parent; U fmt, usage, pool;   /* surface -> tekstur induknya; format/usage/pool */
+    void *level[12];                    /* tekstur: surface per mip level (dibuat sekali) */
 } ComTrace;
 
 static int g_d3d_log_count;
@@ -828,8 +833,9 @@ static ComTrace *tobj_new(int kind, U w, U h, U len) {
     return c;
 }
 static ComTrace *out_obj(U p, int kind, U w, U h, U len) {
+    static int n_log;
     if (!p) return NULL;
-    fprintf(stderr, "[sl][d3d8-trace]   alokasi objek %s %ux%u len=%u\n", kind_name[kind], w, h, len);
+    if (n_log++ < 400) fprintf(stderr, "[sl][d3d8-trace]   alokasi objek %s %ux%u len=%u\n", kind_name[kind], w, h, len);
     ComTrace *o = tobj_new(kind, w, h, len);
     *(void **)(uintptr_t)p = o;
     return o;
@@ -915,16 +921,92 @@ static int dev_state(int s, U *a, ComTrace *self, U *r) {
     return 0;
 }
 
+/* ---- v2: log ringkas. Detail per panggilan hanya utk 3 frame pertama; sesudah
+   itu hanya nilai BARU ([d3d8-new]) + hitungan berkala ([d3d8-stat]). ---- */
+#define D3D_VERBOSE_FRAMES 3
+#define D3D_SEEN_MAX 2048
+static U g_frame, g_calls[K_COUNT][D3D_MAXMETHODS];
+static struct { U slot, k1, v1, v2; } g_seen[D3D_SEEN_MAX];
+static int g_nseen;
+/* catat kombinasi (slot,k1,v1,v2) sekali saja; maksimal 24 variasi per (slot,k1) */
+static void d3d_new(U slot, const char *name, U k1, U v1, U v2) {
+    int same = 0;
+    for (int i = 0; i < g_nseen; i++) {
+        if (g_seen[i].slot != slot || g_seen[i].k1 != k1) continue;
+        if (g_seen[i].v1 == v1 && g_seen[i].v2 == v2) return;
+        same++;
+    }
+    if (same >= 24 || g_nseen >= D3D_SEEN_MAX) return;
+    g_seen[g_nseen].slot = slot; g_seen[g_nseen].k1 = k1; g_seen[g_nseen].v1 = v1; g_seen[g_nseen].v2 = v2; g_nseen++;
+    fprintf(stderr, "[sl][d3d8-new] frame=%u %s %08x %08x %08x\n", g_frame, name, k1, v1, v2);
+}
+/* argumen yang menentukan fitur apa saja yang harus ada di backend GLES2 */
+static void d3d_survey(int s, const char *n, const U *a) {
+    switch (s) {
+    case 20: d3d_new(s, n, a[5], a[4], a[6]); break;              /* CreateTexture: fmt, usage, pool */
+    case 23: d3d_new(s, n, a[3], a[2], a[4]); break;              /* CreateVertexBuffer: fvf, usage, pool */
+    case 24: d3d_new(s, n, a[3], a[2], a[4]); break;              /* CreateIndexBuffer: fmt, usage, pool */
+    case 28: case 29: case 31: d3d_new(s, n, 0, 0, 0); break;     /* CopyRects/UpdateTexture/SetRenderTarget */
+    case 37: d3d_new(s, n, a[1], 0, 0); break;                    /* SetTransform: state */
+    case 50: d3d_new(s, n, a[1], a[2], 0); break;                 /* SetRenderState */
+    case 63: d3d_new(s, n, (a[1] << 16) | a[2], a[3], 0); break;  /* SetTextureStageState */
+    case 70: case 71: d3d_new(s, n, a[1], 0, 0); break;           /* Draw(Indexed)Primitive: tipe */
+    case 72: d3d_new(s, n, a[1], a[4], 0); break;                 /* DrawPrimitiveUP: tipe, stride */
+    case 73: d3d_new(s, n, a[1], a[8], a[6]); break;              /* DrawIndexedPrimitiveUP */
+    case 75: d3d_new(s, n, a[1] != 0, a[2] != 0, a[4]); break;    /* CreateVertexShader */
+    case 76: case 88: d3d_new(s, n, a[1], 0, 0); break;           /* Set{Vertex,Pixel}Shader */
+    case 83: d3d_new(s, n, a[1], a[3], 0); break;                 /* SetStreamSource: stream, stride */
+    case 87: d3d_new(s, n, 0, 0, 0); break;                       /* CreatePixelShader */
+    }
+}
+static void d3d_stat(void) {
+    for (int k = 0; k < K_COUNT; k++) {
+        const MSpec *sp = k == K_D3D ? spec_d3d : k == K_DEV ? spec_dev : k == K_TEX ? spec_tex : k == K_SURF ? spec_surf : spec_buf;
+        for (int i = 3; i < D3D_MAXMETHODS; i++) if (g_calls[k][i])
+            fprintf(stderr, "[sl][d3d8-stat] frame=%u %s::%s total=%u\n", g_frame, kind_name[k], sp[i].n, g_calls[k][i]);
+    }
+}
+#ifdef CAN_EXEC
+static void input_pump(void);
+static U ms_now(void);
+#endif
+static void d3d_present(void) {
+    g_frame++;
+    if (g_frame == 1 || g_frame == 10 || g_frame == 100 || g_frame % 600 == 0) d3d_stat();
+#ifdef CAN_EXEC
+    input_pump();                                    /* supaya SELECT+START tetap jalan */
+    static U last, beat; U now = ms_now();
+    if (now - beat >= 2000) { fprintf(stderr, "[sl][d3d8-beat] frame=%u t=%u ms\n", g_frame, now); beat = now; }
+    if (now - last < 16) usleep((16 - (now - last)) * 1000);   /* ~60 fps, tidak ada vsync nyata */
+    last = ms_now();
+#endif
+}
+
+/* pointer ke dalam permukaan terkunci, memperhitungkan RECT {left,top,..} */
+static void lock_fill(ComTrace *o, U w, U h, U *lr, const I *rect) {
+    U f = o->fmt ? o->fmt : 22, pitch = fmt_pitch(f, w), off = 0;
+    uint8_t *m = obj_mem(o, w * h * 4 + 64);
+    if (rect && rect[0] >= 0 && rect[1] >= 0 && (U)rect[0] < w && (U)rect[1] < h) {
+        if (f == 0x31545844u || (f >= 0x32545844u && f <= 0x35545844u))
+            off = (U)rect[1] / 4 * pitch + (U)rect[0] / 4 * (f == 0x31545844u ? 8 : 16);
+        else off = (U)rect[1] * pitch + (U)rect[0] * fmt_bytes_pp(f);
+    }
+    lr[0] = pitch; lr[1] = (U)(uintptr_t)(m + off);
+}
+
 /* dipanggil dari thunk (cdecl): a[0]=this, a[1..]=argumen asli game */
 static U CDECL_ tdispatch(TCtx *cx, U *a) {
     ComTrace *self = (ComTrace *)(uintptr_t)a[0];
     int k = cx->kind, s = cx->slot;
     static int n_cdf;
     if (k == K_D3D && s == 10 && ++n_cdf > 40) { /* spam enumerasi format: jangan dilog lagi */ }
-    else if (s > 2 && g_d3d_log_count++ < 8000) {
+    else if (s > 2 && g_frame < D3D_VERBOSE_FRAMES && g_d3d_log_count++ < 4000) {
         fprintf(stderr, "[sl][d3d8-trace] %s::%s [slot %d] this=%p args=%08x %08x %08x %08x %08x %08x\n",
                 kind_name[k], cx->name, s, (void *)self, a[1], a[2], a[3], a[4], a[5], a[6]);
     }
+    g_calls[k][s]++;
+    if (k == K_DEV) d3d_survey(s, cx->name, a);
+    if (k == K_DEV && s == 15) { d3d_present(); return 0; }
     if (s == 0) { if (a[2]) *(void **)(uintptr_t)a[2] = self; self->refcount++; return 0; }
     if (s == 1) return (U)++self->refcount;
     if (s == 2) { self->refcount--; return (U)(self->refcount > 0 ? self->refcount : 0); }
@@ -982,23 +1064,30 @@ static U CDECL_ tdispatch(TCtx *cx, U *a) {
     case K_TEX: {
         U lv = a[1] < 12 ? a[1] : 0, lw = self->w >> lv, lh = self->h >> lv; if (!lw) lw = 1; if (!lh) lh = 1;
         if (s == 14 && a[2]) { fill_desc((U *)(uintptr_t)a[2], self, lw, lh); return 0; }                /* GetLevelDesc */
-        if (s == 15) { lw = self->w >> (a[1] < 12 ? a[1] : 0); lh = self->h >> (a[1] < 12 ? a[1] : 0); if (!lw) lw = 1; if (!lh) lh = 1;
-                       ComTrace *o = out_obj(a[2], K_SURF, lw, lh, 0);                                      /* GetSurfaceLevel */
-                       if (o) { o->parent = self; o->fmt = self->fmt; o->usage = self->usage; o->pool = self->pool; self->refcount++; }
-                       return 0; }
-        if (s == 16 && a[2]) { p = (U *)(uintptr_t)a[2];                                                  /* LockRect */
-                       p[0] = fmt_pitch(self->fmt, self->w); p[1] = (U)(uintptr_t)obj_mem(self, self->w * self->h * 4 + 64); return 0; }
+        if (s == 15) {                                                                                     /* GetSurfaceLevel */
+            U n = a[1] < 12 ? a[1] : 0; lw = self->w >> n; lh = self->h >> n; if (!lw) lw = 1; if (!lh) lh = 1;
+            if (!a[2]) return 0;
+            ComTrace *o = self->level[n];
+            if (!o) { o = out_obj(a[2], K_SURF, lw, lh, 0); o->parent = self; o->fmt = self->fmt; o->usage = self->usage; o->pool = self->pool; self->level[n] = o; }
+            else { o->refcount++; *(void **)(uintptr_t)a[2] = o; }
+            self->refcount++; return 0; }
+        if (s == 16 && a[2]) {                                                                             /* LockRect: lewat surface level-nya */
+            U n = a[1] < 12 ? a[1] : 0; lw = self->w >> n; lh = self->h >> n; if (!lw) lw = 1; if (!lh) lh = 1;
+            ComTrace *o = self->level[n];
+            if (!o) { o = tobj_new(K_SURF, lw, lh, 0); o->parent = self; o->fmt = self->fmt; o->usage = self->usage; o->pool = self->pool; self->level[n] = o; }
+            lock_fill(o, lw, lh, (U *)(uintptr_t)a[2], (const I *)(uintptr_t)a[3]); return 0; }
         return 0; }
     case K_SURF:
         if (s == 7 && a[2]) {                                                                              /* GetContainer */
             ComTrace *c = self->parent ? (ComTrace *)self->parent : g_dev_obj;
             c->refcount++; *(void **)(uintptr_t)a[2] = c; return 0; }
         if (s == 8 && a[1]) { fill_desc((U *)(uintptr_t)a[1], self, self->w, self->h); return 0; }       /* GetDesc */
-        if (s == 9 && a[1]) { p = (U *)(uintptr_t)a[1];                                                    /* LockRect */
-                       p[0] = fmt_pitch(self->fmt, self->w); p[1] = (U)(uintptr_t)obj_mem(self, self->w * self->h * 4 + 64); return 0; }
+        if (s == 9 && a[1]) { lock_fill(self, self->w, self->h, (U *)(uintptr_t)a[1], (const I *)(uintptr_t)a[2]); return 0; } /* LockRect */
         return 0;
     case K_BUF:
-        if (s == 11 && a[3]) { *(void **)(uintptr_t)a[3] = obj_mem(self, self->len + 64); return 0; }
+        if (s == 11 && a[3]) {                                       /* Lock(offset, size, ppData, flags) */
+            uint8_t *m = obj_mem(self, self->len + 64);
+            *(void **)(uintptr_t)a[3] = m + (a[1] < self->len ? a[1] : 0); return 0; }
         return 0;
     }
     return 0;
@@ -1344,65 +1433,96 @@ static void *vorbis_sym(const char *n) {
     return f;
 }
 
-/* ---- OpenAL32: passthrough cdecl murni, signature identik Win/Linux ---- */
-static void WINAPI w_alGenSources(I n, U *ids) { typedef void (*F)(I,U*); static F f; if(!f) f=(F)al_sym("alGenSources"); if(f) f(n,ids); }
-static void WINAPI w_alDeleteSources(I n, const U *ids) { typedef void (*F)(I,const U*); static F f; if(!f) f=(F)al_sym("alDeleteSources"); if(f) f(n,ids); }
-static U    WINAPI w_alIsSource(U id) { typedef U (*F)(U); static F f; if(!f) f=(F)al_sym("alIsSource"); return f?f(id):0; }
-static void WINAPI w_alSourcei(U src, I param, I val) { typedef void (*F)(U,I,I); static F f; if(!f) f=(F)al_sym("alSourcei"); if(f) f(src,param,val); }
-static void WINAPI w_alSourcef(U src, I param, float val) { typedef void (*F)(U,I,float); static F f; if(!f) f=(F)al_sym("alSourcef"); if(f) f(src,param,val); }
-static void WINAPI w_alSourcefv(U src, I param, const float *val) { typedef void (*F)(U,I,const float*); static F f; if(!f) f=(F)al_sym("alSourcefv"); if(f) f(src,param,val); }
-static void WINAPI w_alGetSourcei(U src, I param, I *val) { typedef void (*F)(U,I,I*); static F f; if(!f) f=(F)al_sym("alGetSourcei"); if(f) f(src,param,val); else if(val) *val=0; }
-static void WINAPI w_alSourcePlay(U src) { typedef void (*F)(U); static F f; if(!f) f=(F)al_sym("alSourcePlay"); if(f) f(src); }
-static void WINAPI w_alSourceStop(U src) { typedef void (*F)(U); static F f; if(!f) f=(F)al_sym("alSourceStop"); if(f) f(src); }
-static void WINAPI w_alSourceQueueBuffers(U src, I n, const U *bufs) { typedef void (*F)(U,I,const U*); static F f; if(!f) f=(F)al_sym("alSourceQueueBuffers"); if(f) f(src,n,bufs); }
-static void WINAPI w_alSourceUnqueueBuffers(U src, I n, U *bufs) { typedef void (*F)(U,I,U*); static F f; if(!f) f=(F)al_sym("alSourceUnqueueBuffers"); if(f) f(src,n,bufs); }
-static void WINAPI w_alGenBuffers(I n, U *ids) { typedef void (*F)(I,U*); static F f; if(!f) f=(F)al_sym("alGenBuffers"); if(f) f(n,ids); }
-static void WINAPI w_alDeleteBuffers(I n, const U *ids) { typedef void (*F)(I,const U*); static F f; if(!f) f=(F)al_sym("alDeleteBuffers"); if(f) f(n,ids); }
-static void WINAPI w_alBufferData(U buf, I format, const void *data, I size, I freq) {
+/* ---- OpenAL32: passthrough cdecl murni, signature identik Win/Linux ----
+   v2: WAJIB CDECL_ (bukan WINAPI). OpenAL32.dll & vorbisfile.dll memakai cdecl;
+   kalau shim-nya stdcall, argumen dibuang dua kali -> ESP bergeser -> `ret` ke
+   alamat sampah (crash eip=f967874c di log v1, tepat saat init audio). */
+static void CDECL_ w_alGenSources(I n, U *ids) { typedef void (*F)(I,U*); static F f; if(!f) f=(F)al_sym("alGenSources"); if(f) f(n,ids); }
+static void CDECL_ w_alDeleteSources(I n, const U *ids) { typedef void (*F)(I,const U*); static F f; if(!f) f=(F)al_sym("alDeleteSources"); if(f) f(n,ids); }
+static U    CDECL_ w_alIsSource(U id) { typedef U (*F)(U); static F f; if(!f) f=(F)al_sym("alIsSource"); return f?f(id):0; }
+static void CDECL_ w_alSourcei(U src, I param, I val) { typedef void (*F)(U,I,I); static F f; if(!f) f=(F)al_sym("alSourcei"); if(f) f(src,param,val); }
+static void CDECL_ w_alSourcef(U src, I param, float val) { typedef void (*F)(U,I,float); static F f; if(!f) f=(F)al_sym("alSourcef"); if(f) f(src,param,val); }
+static void CDECL_ w_alSourcefv(U src, I param, const float *val) { typedef void (*F)(U,I,const float*); static F f; if(!f) f=(F)al_sym("alSourcefv"); if(f) f(src,param,val); }
+static void CDECL_ w_alGetSourcei(U src, I param, I *val) { typedef void (*F)(U,I,I*); static F f; if(!f) f=(F)al_sym("alGetSourcei"); if(f) f(src,param,val); else if(val) *val=0; }
+static void CDECL_ w_alSourcePlay(U src) { typedef void (*F)(U); static F f; if(!f) f=(F)al_sym("alSourcePlay"); if(f) f(src); }
+static void CDECL_ w_alSourceStop(U src) { typedef void (*F)(U); static F f; if(!f) f=(F)al_sym("alSourceStop"); if(f) f(src); }
+static void CDECL_ w_alSourceQueueBuffers(U src, I n, const U *bufs) { typedef void (*F)(U,I,const U*); static F f; if(!f) f=(F)al_sym("alSourceQueueBuffers"); if(f) f(src,n,bufs); }
+static void CDECL_ w_alSourceUnqueueBuffers(U src, I n, U *bufs) { typedef void (*F)(U,I,U*); static F f; if(!f) f=(F)al_sym("alSourceUnqueueBuffers"); if(f) f(src,n,bufs); }
+static void CDECL_ w_alGenBuffers(I n, U *ids) { typedef void (*F)(I,U*); static F f; if(!f) f=(F)al_sym("alGenBuffers"); if(f) f(n,ids); }
+static void CDECL_ w_alDeleteBuffers(I n, const U *ids) { typedef void (*F)(I,const U*); static F f; if(!f) f=(F)al_sym("alDeleteBuffers"); if(f) f(n,ids); }
+static void CDECL_ w_alBufferData(U buf, I format, const void *data, I size, I freq) {
     typedef void (*F)(U,I,const void*,I,I); static F f; if(!f) f=(F)al_sym("alBufferData"); if(f) f(buf,format,data,size,freq);
 }
-static void WINAPI w_alListenerf(I param, float val) { typedef void (*F)(I,float); static F f; if(!f) f=(F)al_sym("alListenerf"); if(f) f(param,val); }
-static void WINAPI w_alListenerfv(I param, const float *val) { typedef void (*F)(I,const float*); static F f; if(!f) f=(F)al_sym("alListenerfv"); if(f) f(param,val); }
+static void CDECL_ w_alListenerf(I param, float val) { typedef void (*F)(I,float); static F f; if(!f) f=(F)al_sym("alListenerf"); if(f) f(param,val); }
+static void CDECL_ w_alListenerfv(I param, const float *val) { typedef void (*F)(I,const float*); static F f; if(!f) f=(F)al_sym("alListenerfv"); if(f) f(param,val); }
 
-static void *WINAPI w_alcOpenDevice(const char *name) {
+static void *CDECL_ w_alcOpenDevice(const char *name) {
     typedef void *(*F)(const char *); static F f;
     if (!g_alc_h) { g_alc_h = dlopen("libopenal.so.1", RTLD_NOW | RTLD_GLOBAL); if (!g_alc_h) g_alc_h = dlopen("libopenal.so", RTLD_NOW | RTLD_GLOBAL); }
     if (!f) f = g_alc_h ? (F)dlsym(g_alc_h, "alcOpenDevice") : NULL;
     return f ? f(name) : NULL;
 }
-static U WINAPI w_alcCloseDevice(void *dev) { typedef U (*F)(void *); static F f; if (!f) f = (F)al_sym("alcCloseDevice"); return f ? f(dev) : 0; }
-static void *WINAPI w_alcCreateContext(void *dev, const I *attrlist) {
+static U CDECL_ w_alcCloseDevice(void *dev) { typedef U (*F)(void *); static F f; if (!f) f = (F)al_sym("alcCloseDevice"); return f ? f(dev) : 0; }
+static void *CDECL_ w_alcCreateContext(void *dev, const I *attrlist) {
     typedef void *(*F)(void *, const I *); static F f; if (!f) f = (F)al_sym("alcCreateContext"); return f ? f(dev, attrlist) : NULL;
 }
-static U WINAPI w_alcMakeContextCurrent(void *ctx) { typedef U (*F)(void *); static F f; if (!f) f = (F)al_sym("alcMakeContextCurrent"); return f ? f(ctx) : 0; }
-static void WINAPI w_alcDestroyContext(void *ctx) { typedef void (*F)(void *); static F f; if (!f) f = (F)al_sym("alcDestroyContext"); if (f) f(ctx); }
+static U CDECL_ w_alcMakeContextCurrent(void *ctx) { typedef U (*F)(void *); static F f; if (!f) f = (F)al_sym("alcMakeContextCurrent"); return f ? f(ctx) : 0; }
+static void CDECL_ w_alcDestroyContext(void *ctx) { typedef void (*F)(void *); static F f; if (!f) f = (F)al_sym("alcDestroyContext"); if (f) f(ctx); }
 
 /* ---- vorbisfile: ov_open_callbacks, ov_read, ov_pcm_seek/total (int64!), ov_info, ov_comment ---- */
-static I WINAPI w_ov_open_callbacks(void *datasource, void *vf, const char *initial, long ibytes, void *callbacks) {
-    typedef I (*F)(void*, void*, const char*, long, void*); static F f;
-    if (!f) f = (F)vorbis_sym("ov_open_callbacks");
-    return f ? f(datasource, vf, initial, ibytes, callbacks) : -1;
+/* ov_callbacks dikirim BY VALUE (4 pointer = 16 byte di stack), bukan pointer. */
+typedef struct { void *read_func, *seek_func, *close_func, *tell_func; } OvCallbacks;
+/* Buffer OggVorbis_File milik game berukuran versi x86, sedangkan lib yang jalan
+   bisa lib ARM native (lewat box86) yang layout/ukurannya bisa berbeda. Jadi
+   lib diberi buffer milik loader yang longgar; pointer game hanya jadi kunci.
+   Game tidak mengimpor ov_clear, jadi buffer dipakai ulang per pointer. */
+#define OV_SLOTS 128
+static struct { void *guest, *host; } g_ov[OV_SLOTS];
+static pthread_mutex_t g_ov_m = PTHREAD_MUTEX_INITIALIZER;
+static void *ov_host(void *guest, int create) {
+    void *h = NULL; int freei = -1;
+    pthread_mutex_lock(&g_ov_m);
+    for (int i = 0; i < OV_SLOTS; i++) {
+        if (g_ov[i].guest == guest) { h = g_ov[i].host; break; }
+        if (!g_ov[i].guest && freei < 0) freei = i;
+    }
+    if (!h && create && freei >= 0) { h = calloc(1, 4096); if (h) { g_ov[freei].guest = guest; g_ov[freei].host = h; } }
+    pthread_mutex_unlock(&g_ov_m);
+    return h;
 }
-static I WINAPI w_ov_read(void *vf, char *buf, int len, int bigendianp, int word, int sgned, int *bitstream) {
+static I CDECL_ w_ov_open_callbacks(void *datasource, void *vf, const char *initial, long ibytes, OvCallbacks cb) {
+    typedef I (*F)(void*, void*, const char*, long, OvCallbacks); static F f;
+    if (!f) f = (F)vorbis_sym("ov_open_callbacks");
+    void *h = ov_host(vf, 1);
+    I r = (f && h) ? f(datasource, h, initial, ibytes, cb) : -1;
+    TR("ov_open_callbacks(vf=%p) -> %d\n", vf, r);
+    return r;
+}
+static I CDECL_ w_ov_read(void *vf, char *buf, int len, int bigendianp, int word, int sgned, int *bitstream) {
     typedef long (*F)(void*, char*, int, int, int, int, int*); static F f;
     if (!f) f = (F)vorbis_sym("ov_read");
-    return f ? (I)f(vf, buf, len, bigendianp, word, sgned, bitstream) : 0;
+    void *h = ov_host(vf, 0);
+    return (f && h) ? (I)f(h, buf, len, bigendianp, word, sgned, bitstream) : 0;
 }
-static int64_t WINAPI w_ov_pcm_total(void *vf, int i) {
+static int64_t CDECL_ w_ov_pcm_total(void *vf, int i) {
     typedef int64_t (*F)(void*, int); static F f; if (!f) f = (F)vorbis_sym("ov_pcm_total");
-    return f ? f(vf, i) : 0;
+    void *h = ov_host(vf, 0);
+    return (f && h) ? f(h, i) : 0;
 }
-static int64_t WINAPI w_ov_pcm_seek(void *vf, int64_t pos) {
+static I CDECL_ w_ov_pcm_seek(void *vf, int64_t pos) {
     typedef int (*F)(void*, int64_t); static F f; if (!f) f = (F)vorbis_sym("ov_pcm_seek");
-    return f ? f(vf, pos) : -1;
+    void *h = ov_host(vf, 0);
+    return (f && h) ? f(h, pos) : -1;
 }
-static void *WINAPI w_ov_info(void *vf, int link) {
+static void *CDECL_ w_ov_info(void *vf, int link) {
     typedef void *(*F)(void*, int); static F f; if (!f) f = (F)vorbis_sym("ov_info");
-    return f ? f(vf, link) : NULL;
+    void *h = ov_host(vf, 0);
+    return (f && h) ? f(h, link) : NULL;
 }
-static void *WINAPI w_ov_comment(void *vf, int link) {
+static void *CDECL_ w_ov_comment(void *vf, int link) {
     typedef void *(*F)(void*, int); static F f; if (!f) f = (F)vorbis_sym("ov_comment");
-    return f ? f(vf, link) : NULL;
+    void *h = ov_host(vf, 0);
+    return (f && h) ? f(h, link) : NULL;
 }
 #endif /* CAN_EXEC */
 
