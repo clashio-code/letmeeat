@@ -73,9 +73,41 @@
 #include <asm/ldt.h>
 #include <ucontext.h>
 #include <SDL2/SDL.h>
-#define GL_GLEXT_PROTOTYPES
-#include <GLES2/gl2.h>
-#include <GLES2/gl2ext.h>
+/* v4: GLES2 TIDAK di-link langsung lagi (-lGLESv2 dihapus dari compile) -
+   box86 di device gagal resolve "libGLESv2.so.2" sbg dependency WAJIB saat
+   startup proses (persis spt pesan "Error loading needed lib libGLESv2.so.2"
+   -> proses mati SEBELUM main() jalan sama sekali, beda dgn OpenAL/vorbisfile
+   yg cuma dlopen lazy dan aman kalau tidak ketemu). Semua simbol gl* di bawah
+   di-resolve manual via dlopen+dlsym (sama persis pola OpenAL), supaya loader
+   tetap bisa START walau nama/versi libGLESv2 di device berbeda - baru gagal
+   (dgn pesan jelas) saat BENAR2 dipanggil kalau libnya tak ketemu. */
+typedef unsigned int GLenum, GLuint, GLbitfield;
+typedef int GLint, GLsizei, GLboolean;
+typedef float GLfloat, GLclampf;
+typedef char GLchar;
+#define GL_COLOR_BUFFER_BIT 0x4000
+#define GL_DEPTH_BUFFER_BIT 0x0100
+#define GL_STENCIL_BUFFER_BIT 0x0400
+#define GL_VERTEX_SHADER 0x8B31
+#define GL_FRAGMENT_SHADER 0x8B30
+#define GL_COMPILE_STATUS 0x8B81
+#define GL_LINK_STATUS 0x8B82
+#define GL_FLOAT 0x1406
+#define GL_UNSIGNED_BYTE 0x1401
+#define GL_UNSIGNED_SHORT 0x1403
+#define GL_TRIANGLES 0x0004
+#define GL_TEXTURE_2D 0x0DE1
+#define GL_TEXTURE0 0x84C0
+#define GL_RGBA 0x1908
+#define GL_TEXTURE_MIN_FILTER 0x2801
+#define GL_TEXTURE_MAG_FILTER 0x2800
+#define GL_TEXTURE_WRAP_S 0x2802
+#define GL_TEXTURE_WRAP_T 0x2803
+#define GL_LINEAR 0x2601
+#define GL_CLAMP_TO_EDGE 0x812F
+#define GL_FALSE 0
+#define GL_TRUE 1
+#define GL_RENDERER 0x1F01
 #endif
 #ifdef __i386__
 #define WINAPI __attribute__((stdcall))
@@ -927,6 +959,104 @@ static int dev_state(int s, U *a, ComTrace *self, U *r) {
     return 0;
 }
 
+
+/* ---- Resolver GLES2 via dlopen (lihat komentar panjang di atas blok include - alasan kenapa
+   TIDAK link langsung -lGLESv2 lagi). Satu handle dlopen dicoba beberapa nama lib umum. ---- */
+#ifdef CAN_EXEC
+static void *g_gles2_h;
+static void *gles2_sym(const char *n) {
+    if (!g_gles2_h) {
+        const char *cands[] = { "libGLESv2.so.2", "libGLESv2.so.1", "libGLESv2.so", "libGLESv2.so.0" };
+        for (unsigned i = 0; i < sizeof cands / sizeof *cands && !g_gles2_h; i++)
+            g_gles2_h = dlopen(cands[i], RTLD_NOW | RTLD_GLOBAL);
+        if (!g_gles2_h) fprintf(stderr, "[sl][gl] !! libGLESv2 tidak ketemu (coba .so.2/.so.1/.so/.so.0) - render GLES2 TIDAK akan jalan\n");
+        else fprintf(stderr, "[sl][gl] libGLESv2 dimuat via dlopen\n");
+    }
+    void *f = g_gles2_h ? dlsym(g_gles2_h, n) : NULL;
+    if (!f) fprintf(stderr, "[sl][gl] !! simbol GLES2 tidak ada: %s\n", n);
+    return f;
+}
+#define GLFN0(ret, name) static ret name(void) { typedef ret (*F)(void); static F f; if(!f) f=(F)gles2_sym(#name); if(f) return f(); return (ret)0; }
+#define GLFN0V(name) static void name(void) { typedef void (*F)(void); static F f; if(!f) f=(F)gles2_sym(#name); if(f) f(); }
+#define GLFN1(ret, name, t1) static ret name(t1 a) { typedef ret (*F)(t1); static F f; if(!f) f=(F)gles2_sym(#name); if(f) return f(a); return (ret)0; }
+#define GLFN1V(name, t1) static void name(t1 a) { typedef void (*F)(t1); static F f; if(!f) f=(F)gles2_sym(#name); if(f) f(a); }
+#define GLFN2V(name, t1, t2) static void name(t1 a, t2 b) { typedef void (*F)(t1,t2); static F f; if(!f) f=(F)gles2_sym(#name); if(f) f(a,b); }
+#define GLFN3V(name, t1, t2, t3) static void name(t1 a, t2 b, t3 c) { typedef void (*F)(t1,t2,t3); static F f; if(!f) f=(F)gles2_sym(#name); if(f) f(a,b,c); }
+#define GLFN4V(name, t1, t2, t3, t4) static void name(t1 a, t2 b, t3 c, t4 d) { typedef void (*F)(t1,t2,t3,t4); static F f; if(!f) f=(F)gles2_sym(#name); if(f) f(a,b,c,d); }
+#define GLFN5V(name, t1, t2, t3, t4, t5) static void name(t1 a, t2 b, t3 c, t4 d, t5 e) { typedef void (*F)(t1,t2,t3,t4,t5); static F f; if(!f) f=(F)gles2_sym(#name); if(f) f(a,b,c,d,e); }
+#define GLFN6V(name, t1, t2, t3, t4, t5, t6) static void name(t1 a, t2 b, t3 c, t4 d, t5 e, t6 g) { typedef void (*F)(t1,t2,t3,t4,t5,t6); static F f; if(!f) f=(F)gles2_sym(#name); if(f) f(a,b,c,d,e,g); }
+#define GLFN9V(name, t1,t2,t3,t4,t5,t6,t7,t8,t9) static void name(t1 a,t2 b,t3 c,t4 d,t5 e,t6 g,t7 h,t8 i,t9 j) { typedef void (*F)(t1,t2,t3,t4,t5,t6,t7,t8,t9); static F f; if(!f) f=(F)gles2_sym(#name); if(f) f(a,b,c,d,e,g,h,i,j); }
+
+GLFN1V(glClear, GLbitfield)
+GLFN4V(glClearColor, GLfloat, GLfloat, GLfloat, GLfloat)
+GLFN1V(glClearDepthf, GLfloat)
+GLFN1V(glClearStencil, GLint)
+static void glShaderSource(GLuint shader, GLsizei count, const char **string, const GLint *length) {
+    typedef void (*F)(GLuint, GLsizei, const char **, const GLint *); static F f;
+    if (!f) f = (F)gles2_sym("glShaderSource"); if (f) f(shader, count, string, length);
+}
+GLFN1V(glCompileShader, GLuint)
+GLFN1(GLuint, glCreateShader, GLenum)
+static void glGetShaderiv(GLuint shader, GLenum pname, GLint *params) {
+    typedef void (*F)(GLuint, GLenum, GLint *); static F f; if (!f) f = (F)gles2_sym("glGetShaderiv"); if (f) f(shader, pname, params);
+}
+static void glGetShaderInfoLog(GLuint shader, GLsizei bufSize, GLsizei *length, char *infoLog) {
+    typedef void (*F)(GLuint, GLsizei, GLsizei *, char *); static F f;
+    if (!f) f = (F)gles2_sym("glGetShaderInfoLog"); if (f) f(shader, bufSize, length, infoLog);
+}
+GLFN0(GLuint, glCreateProgram)
+GLFN2V(glAttachShader, GLuint, GLuint)
+static void glBindAttribLocation(GLuint program, GLuint index, const char *name) {
+    typedef void (*F)(GLuint, GLuint, const char *); static F f;
+    if (!f) f = (F)gles2_sym("glBindAttribLocation"); if (f) f(program, index, name);
+}
+GLFN1V(glLinkProgram, GLuint)
+static void glGetProgramiv(GLuint program, GLenum pname, GLint *params) {
+    typedef void (*F)(GLuint, GLenum, GLint *); static F f; if (!f) f = (F)gles2_sym("glGetProgramiv"); if (f) f(program, pname, params);
+}
+static void glGetProgramInfoLog(GLuint program, GLsizei bufSize, GLsizei *length, char *infoLog) {
+    typedef void (*F)(GLuint, GLsizei, GLsizei *, char *); static F f;
+    if (!f) f = (F)gles2_sym("glGetProgramInfoLog"); if (f) f(program, bufSize, length, infoLog);
+}
+static GLint glGetUniformLocation(GLuint program, const char *name) {
+    typedef GLint (*F)(GLuint, const char *); static F f; if (!f) f = (F)gles2_sym("glGetUniformLocation"); return f ? f(program, name) : -1;
+}
+static const char *glGetString_real(GLenum name) {
+    typedef const char *(*F)(GLenum); static F f; if (!f) f = (F)gles2_sym("glGetString"); return f ? f(name) : NULL;
+}
+#define glGetString glGetString_real
+GLFN1V(glUseProgram, GLuint)
+static void glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value) {
+    typedef void (*F)(GLint, GLsizei, GLboolean, const GLfloat *); static F f;
+    if (!f) f = (F)gles2_sym("glUniformMatrix4fv"); if (f) f(location, count, transpose, value);
+}
+GLFN2V(glUniform1f, GLint, GLfloat)
+GLFN2V(glUniform1i, GLint, GLint)
+GLFN1V(glActiveTexture, GLenum)
+GLFN2V(glBindTexture, GLenum, GLuint)
+static void glGenTextures(GLsizei n, GLuint *textures) {
+    typedef void (*F)(GLsizei, GLuint *); static F f; if (!f) f = (F)gles2_sym("glGenTextures"); if (f) f(n, textures);
+}
+GLFN3V(glTexParameteri, GLenum, GLenum, GLint)
+static void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height,
+                          GLint border, GLenum format, GLenum type, const void *pixels) {
+    typedef void (*F)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *); static F f;
+    if (!f) f = (F)gles2_sym("glTexImage2D"); if (f) f(target, level, internalformat, width, height, border, format, type, pixels);
+}
+GLFN1V(glEnableVertexAttribArray, GLuint)
+GLFN1V(glDisableVertexAttribArray, GLuint)
+static void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer) {
+    typedef void (*F)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *); static F f;
+    if (!f) f = (F)gles2_sym("glVertexAttribPointer"); if (f) f(index, size, type, normalized, stride, pointer);
+}
+GLFN3V(glDrawArrays, GLenum, GLint, GLsizei)
+static void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
+    typedef void (*F)(GLenum, GLsizei, GLenum, const void *); static F f;
+    if (!f) f = (F)gles2_sym("glDrawElements"); if (f) f(mode, count, type, indices);
+}
+GLFN4V(glViewport, GLint, GLint, GLsizei, GLsizei)
+#endif /* CAN_EXEC */
+
 #ifdef CAN_EXEC
 /* ================================================================== */
 /* BACKEND RENDER GLES2 - v3: SEBELUMNYA state D3D8 (transform, render  */
@@ -1226,10 +1356,11 @@ static U CDECL_ tdispatch(TCtx *cx, U *a) {
         case 60: if (a[2]) *(void **)(uintptr_t)a[2] = NULL; return 0;           /* GetTexture */
         case 75: if (a[3]) *(U *)(uintptr_t)a[3] = 1; return 0;                  /* CreateVertexShader handle */
         case 87: if (a[2]) *(U *)(uintptr_t)a[2] = 1; return 0;                  /* CreatePixelShader handle */
-        /* ---- v3: render NYATA lewat GLES2 (sebelumnya semua ini no-op). Dibungkus
-           blok CAN_EXEC supaya mode DRYRUN (-DDRYRUN, tanpa include GLES2/gl2.h)
-           tetap bisa dikompilasi - DRYRUN hanya perlu parsing PE/import, tidak perlu
-           render nyata sama sekali. ---- */
+        /* ---- v3/v4: render NYATA lewat GLES2 (sebelumnya semua ini no-op). Dibungkus
+           blok CAN_EXEC supaya mode DRYRUN tetap bisa dikompilasi - DRYRUN hanya
+           perlu parsing PE/import, tidak perlu render nyata sama sekali. v4: semua
+           simbol gl* di-resolve via dlopen (lihat gles2_sym), tidak link -lGLESv2
+           langsung lagi. ---- */
 #ifdef CAN_EXEC
         case 34: gles2_init(); g_scene_active = 1; return 0;                     /* BeginScene */
         case 35: g_scene_active = 0; return 0;                                  /* EndScene */
