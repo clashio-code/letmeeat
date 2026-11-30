@@ -944,6 +944,30 @@ static void **vt_get(int kind) {
     return tab[kind] = vt;
 }
 
+/* ---------------- DEBUG: SL_CALLTRACE=1 -> log nama tiap shim Win32 yang dipanggil game ----------------
+   thunk: pushfd; pushad; push name; call ct_log; add esp,4; popad; popfd; push real; ret
+   (tidak mengubah register/argumen, jadi aman utk semua shim)                                       */
+static void CDECL_ ct_log(const char *name) {
+    static int n; if (n++ < 4000) fprintf(stderr, "[sl][call] %s\n", name);
+}
+static void *make_call_trace(const char *name, void *real) {
+    if (!g_thunk_mem) {
+        g_thunk_mem = mmap(NULL, 1 << 16, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+        if (g_thunk_mem == MAP_FAILED) { perror("mmap thunk"); exit(1); }
+    }
+    uint8_t *p = g_thunk_mem + g_thunk_used, *q = p; g_thunk_used += 32;
+    U nm = (U)(uintptr_t)name, fn = (U)(uintptr_t)ct_log, rl = (U)(uintptr_t)real;
+    *q++ = 0x9C; *q++ = 0x60;
+    *q++ = 0x68; memcpy(q, &nm, 4); q += 4;
+    *q++ = 0xB8; memcpy(q, &fn, 4); q += 4;
+    *q++ = 0xFF; *q++ = 0xD0;
+    *q++ = 0x83; *q++ = 0xC4; *q++ = 0x04;
+    *q++ = 0x61; *q++ = 0x9D;
+    *q++ = 0x68; memcpy(q, &rl, 4); q += 4;
+    *q++ = 0xC3;
+    return p;
+}
+
 static void *WINAPI d3d8_Create(U ver) {
     TR("Direct3DCreate8(%u) -> objek trace (bukan render sungguhan)\n", ver);
     if (!g_d3d_obj) g_d3d_obj = tobj_new(K_D3D, 0, 0, 0);
@@ -1457,6 +1481,7 @@ static U load_pe(const char *path) {
             else {
                 const char *nm = (const char *)(g_mem + *oft + 2);
                 snprintf(label, sizeof label, "%s!%s", dll, nm); fn = shim_lookup(nm);
+                if (fn && getenv("SL_CALLTRACE")) fn = make_call_trace(nm, fn);
             }
             if (fn) ok++; else { miss++; fprintf(stderr, "  [kosong] %s\n", label); }
 #ifdef CAN_EXEC
