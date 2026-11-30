@@ -858,11 +858,70 @@ static void fill_desc(U *p, ComTrace *o, U w, U h) {   /* D3DSURFACE_DESC (8 dwo
 }
 static void *obj_mem(ComTrace *c, U bytes) { if (!c->mem) c->mem = calloc(1, bytes ? bytes : 16); return c->mem; }
 
+
+/* ---------------- state device D3D8 (disimpan supaya method Get* mengembalikan data/objek yang valid) ---------------- */
+static U g_xf[300][16];                 /* VIEW=2, PROJ=3, TEX0-7=16..23, WORLD=256+n */
+static U g_rs[256], g_tss[8][40], g_vp[6], g_mat[17], g_light[16][26], g_lighten[16];
+static void *g_tex[8], *g_stream[16], *g_ib, *g_rt; static U g_stride[16], g_ibbase, g_vs, g_ps;
+static ComTrace *g_bb, *g_zs;
+static int xf_idx(U st) {
+    if (st == 2) return 0; if (st == 3) return 1;
+    if (st >= 16 && st < 24) return 2 + (int)(st - 16);
+    if (st >= 256 && st < 256 + 280) return 10 + (int)(st - 256);
+    return -1;
+}
+static void dev_state_init(U w, U h) {
+    for (int i = 0; i < 300; i++) { memset(g_xf[i], 0, 64); g_xf[i][0] = g_xf[i][5] = g_xf[i][10] = g_xf[i][15] = 0x3f800000u; }
+    g_vp[2] = w; g_vp[3] = h; g_vp[5] = 0x3f800000u;
+}
+static void ret_obj(U pp, void *o) { if (!pp) return; *(void **)(uintptr_t)pp = o; if (o) ((ComTrace *)o)->refcount++; }
+/* return 1 kalau slot ditangani (hasil di *r) */
+static int dev_state(int s, U *a, ComTrace *self, U *r) {
+    U *p; *r = 0;
+    switch (s) {
+    case 16: case 32: case 31:
+        if (s == 31) { if (a[1]) g_rt = (void *)(uintptr_t)a[1]; return 1; }
+        if (!g_bb) { g_bb = tobj_new(K_SURF, self->w, self->h, 0); g_bb->fmt = 22; g_bb->usage = 1; g_bb->parent = self; }
+        ret_obj(s == 16 ? a[3] : a[1], (s == 32 && g_rt) ? g_rt : (void *)g_bb); return 1;
+    case 33:
+        if (!g_zs) { g_zs = tobj_new(K_SURF, self->w, self->h, 0); g_zs->fmt = 80; g_zs->usage = 2; g_zs->parent = self; }
+        ret_obj(a[1], g_zs); return 1;
+    case 37: case 38: { int i = xf_idx(a[1]); p = (U *)(uintptr_t)a[2];
+        if (i >= 0 && p) { if (s == 37) memcpy(g_xf[i], p, 64); else memcpy(p, g_xf[i], 64); } return 1; }
+    case 40: if (a[1]) memcpy(g_vp, (void *)(uintptr_t)a[1], 24); return 1;
+    case 41: if (a[1]) memcpy((void *)(uintptr_t)a[1], g_vp, 24); return 1;
+    case 42: if (a[1]) memcpy(g_mat, (void *)(uintptr_t)a[1], 68); return 1;
+    case 43: if (a[1]) memcpy((void *)(uintptr_t)a[1], g_mat, 68); return 1;
+    case 44: if (a[1] < 16 && a[2]) memcpy(g_light[a[1]], (void *)(uintptr_t)a[2], 104); return 1;
+    case 45: if (a[1] < 16 && a[2]) memcpy((void *)(uintptr_t)a[2], g_light[a[1]], 104); return 1;
+    case 46: if (a[1] < 16) g_lighten[a[1]] = a[2]; return 1;
+    case 47: if (a[1] < 16 && a[2]) *(U *)(uintptr_t)a[2] = g_lighten[a[1]]; return 1;
+    case 50: if (a[1] < 256) g_rs[a[1]] = a[2]; return 1;
+    case 51: if (a[1] < 256 && a[2]) *(U *)(uintptr_t)a[2] = g_rs[a[1]]; return 1;
+    case 60: if (a[1] < 8) ret_obj(a[2], g_tex[a[1]]); else if (a[2]) *(void **)(uintptr_t)a[2] = NULL; return 1;
+    case 61: if (a[1] < 8) g_tex[a[1]] = (void *)(uintptr_t)a[2]; return 1;
+    case 62: if (a[1] < 8 && a[2] < 40 && a[3]) *(U *)(uintptr_t)a[3] = g_tss[a[1]][a[2]]; return 1;
+    case 63: if (a[1] < 8 && a[2] < 40) g_tss[a[1]][a[2]] = a[3]; return 1;
+    case 76: g_vs = a[1]; return 1;
+    case 77: if (a[1]) *(U *)(uintptr_t)a[1] = g_vs; return 1;
+    case 88: g_ps = a[1]; return 1;
+    case 89: if (a[1]) *(U *)(uintptr_t)a[1] = g_ps; return 1;
+    case 83: if (a[1] < 16) { g_stream[a[1]] = (void *)(uintptr_t)a[2]; g_stride[a[1]] = a[3]; } return 1;
+    case 84: if (a[1] < 16) { ret_obj(a[2], g_stream[a[1]]); if (a[3]) *(U *)(uintptr_t)a[3] = g_stride[a[1]]; }
+             else { if (a[2]) *(void **)(uintptr_t)a[2] = NULL; if (a[3]) *(U *)(uintptr_t)a[3] = 0; } return 1;
+    case 85: g_ib = (void *)(uintptr_t)a[1]; g_ibbase = a[2]; return 1;
+    case 86: ret_obj(a[1], g_ib); if (a[2]) *(U *)(uintptr_t)a[2] = g_ibbase; return 1;
+    }
+    return 0;
+}
+
 /* dipanggil dari thunk (cdecl): a[0]=this, a[1..]=argumen asli game */
 static U CDECL_ tdispatch(TCtx *cx, U *a) {
     ComTrace *self = (ComTrace *)(uintptr_t)a[0];
     int k = cx->kind, s = cx->slot;
-    if (s > 2 && g_d3d_log_count++ < 1500) {
+    static int n_cdf;
+    if (k == K_D3D && s == 10 && ++n_cdf > 40) { /* spam enumerasi format: jangan dilog lagi */ }
+    else if (s > 2 && g_d3d_log_count++ < 8000) {
         fprintf(stderr, "[sl][d3d8-trace] %s::%s [slot %d] this=%p args=%08x %08x %08x %08x %08x %08x\n",
                 kind_name[k], cx->name, s, (void *)self, a[1], a[2], a[3], a[4], a[5], a[6]);
     }
@@ -889,12 +948,14 @@ static U CDECL_ tdispatch(TCtx *cx, U *a) {
             if (pp) fprintf(stderr, "[sl][d3d8-trace]   PresentParams: %ux%u fmt=%u nBB=%u msaa=%u swap=%u hwnd=%08x windowed=%u zbuf=%u zfmt=%u flags=%08x\n",
                             pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], pp[6], pp[7], pp[8], pp[9], pp[10]);
             if (pp) { g_dev_obj->w = pp[0]; g_dev_obj->h = pp[1]; }
+            dev_state_init(g_dev_obj->w, g_dev_obj->h);
             fprintf(stderr, "[sl][d3d8-trace]   CreateDevice -> D3D_OK, device=%p\n", (void *)g_dev_obj);
             if (a[6]) *(void **)(uintptr_t)a[6] = g_dev_obj;
             return 0; }
         }
         return 0;
     case K_DEV: {
+        { U rv; if (dev_state(s, a, self, &rv)) return rv; }
         U bw = self->w ? self->w : 640, bh = self->h ? self->h : 480;
         switch (s) {
         case 4: return 64u << 20;                          /* GetAvailableTextureMem */
@@ -1016,6 +1077,7 @@ static void *WINAPI d3d8_Create(U ver) {
         for (int k = 0; k < K_COUNT; k++) vt_get(k);
         g_d3d_obj = tobj_new(K_D3D, 0, 0, 0);
         g_dev_obj = tobj_new(K_DEV, 640, 480, 0);
+        dev_state_init(640, 480);
         fprintf(stderr, "[sl][d3d8-trace] siap: thunk=%zu byte, d3d=%p dev=%p\n", (size_t)g_thunk_used, (void *)g_d3d_obj, (void *)g_dev_obj);
     }
     return g_d3d_obj;
