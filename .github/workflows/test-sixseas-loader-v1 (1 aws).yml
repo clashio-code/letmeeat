@@ -1,4 +1,4 @@
-name: Test sixseas_loader.c v3 (render GLES2 NYATA aktif - BeginScene/Clear/DrawPrimitive/DrawIndexedPrimitive/Present) - compile + dry-run
+name: Test sixseas_loader.c v4 (GLES2 via dlopen, bukan link langsung - fix box86 'Error loading needed lib libGLESv2.so.2') - compile + dry-run
 
 # Loader PE32 (x86) untuk "Secrets Of Six Seas" game.exe, tanpa Wine.
 # Turunan dari test-luxor-loader-v20.yml -> v1/v2 (trace-only) -> v3 ini.
@@ -18,7 +18,15 @@ name: Test sixseas_loader.c v3 (render GLES2 NYATA aktif - BeginScene/Clear/Draw
 # visual (warna/transparansi salah) atau crash baru di tahap ini.
 #
 # Cara pakai:
-# 1. Commit file ini sebagai .github/workflows/test-sixseas-loader-v3.yml
+#
+# v4: v3 di-link LANGSUNG ke -lGLESv2, tapi box86 di device Anbernic gagal
+# resolve "libGLESv2.so.2" sbg dependency WAJIB saat startup proses ("Error
+# loading needed lib libGLESv2.so.2" -> proses mati SEBELUM main() jalan).
+# v4 TIDAK link -lGLESv2 lagi - semua simbol gl* di-resolve lewat dlopen
+# saat runtime (coba .so.2/.so.1/.so/.so.0), sama persis pola OpenAL yg
+# sudah terbukti jalan - loader sekarang tetap START walau versi/nama lib
+# GLES2 di device berbeda, baru gagal (dgn pesan jelas) kalau BENAR2 dipanggil.
+# 1. Commit file ini sebagai .github/workflows/test-sixseas-loader-v4.yml
 # 2. Pastikan game/game.exe (dari "Secrets Of Six Seas") sudah ada di repo
 # 3. Run workflow manual lewat tab Actions.
 
@@ -39,7 +47,9 @@ jobs:
           sudo dpkg --add-architecture i386
           sudo apt-get update -o Acquire::Retries=2 -o Acquire::http::Timeout=15
           sudo apt-get install -y gcc-multilib g++-multilib libsdl2-dev:i386 \
-            libgl1-mesa-dev:i386 libgles2-mesa-dev:i386 libopenal-dev:i386 libvorbis-dev:i386 pkg-config
+            libgl1-mesa-dev:i386 libopenal-dev:i386 libvorbis-dev:i386 pkg-config
+          # v4: libgles2-mesa-dev:i386 TIDAK perlu lagi - GLES2 tidak di-link/include
+          # saat compile sama sekali, hanya dlopen saat runtime (lihat komentar di atas).
           sudo apt-get install -y xvfb libgl1-mesa-dri mesa-utils alsa-utils
 
       - name: Checkout source sixseas_loader.c (sudah ditulis di repo sbg src/sixseas_loader.c)
@@ -63,8 +73,9 @@ jobs:
           fi
           echo "SDL_CFLAGS=$SDL_CFLAGS"
           echo "SDL_LIBS=$SDL_LIBS"
-          # -lGLESv2 WAJIB: backend render D3D8->GLES2 (shader, glDrawArrays/Elements dkk) linked langsung.
-          gcc -m32 -O1 -o out_loader src/sixseas_loader.c $SDL_CFLAGS $SDL_LIBS -lGLESv2 -lpthread -ldl
+          # v4: GLES2 TIDAK di-link langsung lagi (lihat komentar di atas file ini) -
+          # semua simbol gl* di-resolve via dlopen saat runtime, sama spt OpenAL/vorbisfile.
+          gcc -m32 -O1 -o out_loader src/sixseas_loader.c $SDL_CFLAGS $SDL_LIBS -lpthread -ldl
           echo "Compile OK (mode normal, -m32, SDL2+GLES2+dl linked, OpenAL/vorbisfile via dlopen runtime)"
           file out_loader
 
