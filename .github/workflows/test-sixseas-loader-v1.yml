@@ -36,6 +36,7 @@ jobs:
           sudo apt-get update -o Acquire::Retries=2 -o Acquire::http::Timeout=15
           sudo apt-get install -y gcc-multilib g++-multilib libsdl2-dev:i386 \
             libgl1-mesa-dev:i386 libopenal-dev:i386 libvorbis-dev:i386 pkg-config
+          sudo apt-get install -y xvfb libgl1-mesa-dri mesa-utils alsa-utils
 
       - name: Checkout source sixseas_loader.c (sudah ditulis di repo sbg src/sixseas_loader.c)
         run: |
@@ -75,6 +76,46 @@ jobs:
             echo "!! game/game.exe tidak ditemukan di repo setelah checkout."
             exit 1
           fi
+
+      - name: "Jalankan SUNGGUHAN (bukan --dry) di bawah Xvfb, tangkap log [d3d8-trace]"
+        timeout-minutes: 3
+        run: |
+          # Game ini butuh display beneran (bukan --dry) supaya CreateWindowExA
+          # dan Direct3DCreate8/CreateDevice benar2 dipanggil - itu baru memicu
+          # log [sl][d3d8-trace] yang jadi tujuan step ini. Runner GitHub Actions
+          # tidak punya display fisik, jadi dipakai Xvfb (X server virtual) +
+          # ALSA dummy supaya SDL_Init(AUDIO) tidak langsung gagal keras.
+          #
+          # Game TIDAK akan keluar sendiri (render cuma trace-only, loop utama
+          # akan terus jalan "kosong" menunggu frame yg tidak pernah selesai
+          # digambar beneran) - makanya dipaksa timeout dgn `timeout 20s`.
+          # Exit code dari `timeout` saat proses dibunuh (124) dianggap NORMAL
+          # di sini, bukan kegagalan.
+          sudo modprobe snd-dummy 2>/dev/null || echo "snd-dummy tidak tersedia (kernel runner), lanjut tanpa itu - OpenAL/SDL biasanya tetap bisa jalan dgn backend null"
+          export SDL_AUDIODRIVER=dummy
+          export ALSA_CARD=Dummy
+          Xvfb :99 -screen 0 1024x768x24 &
+          XVFB_PID=$!
+          sleep 2
+          export DISPLAY=:99
+          export LL_TRACE=1
+          cd game
+          set +e
+          timeout --signal=TERM 20s ../out_loader --trace game.exe 2>&1 | tee ../run_trace.log
+          RC=$?
+          set -e
+          echo "exit code loader (124 = dihentikan oleh timeout, itu DIHARAPKAN): $RC"
+          kill "$XVFB_PID" 2>/dev/null || true
+          echo "== ringkasan baris [d3d8-trace] yang tertangkap =="
+          grep -F "[d3d8-trace]" ../run_trace.log | sort | uniq -c | sort -rn || echo "(tidak ada baris d3d8-trace tertangkap - lihat run_trace.log penuh utk diagnosa)"
+
+      - name: Upload log run sungguhan
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sixseas-loader-run-trace-log
+          path: run_trace.log
+          retention-days: 30
 
       - name: Upload binary hasil compile
         uses: actions/upload-artifact@v4
