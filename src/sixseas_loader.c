@@ -748,6 +748,7 @@ typedef struct ComTrace {
     const char **names;
     int refcount;
     int kind; U w, h, len; void *mem;   /* dipakai objek D3D8 (tekstur/surface/buffer) */
+    void *parent; U fmt, usage, pool;   /* surface -> tekstur induknya; format/usage/pool */
 } ComTrace;
 
 static int g_d3d_log_count;
@@ -826,10 +827,34 @@ static ComTrace *tobj_new(int kind, U w, U h, U len) {
     c->lpVtbl = vt_get(kind); c->kind = kind; c->refcount = 1; c->w = w; c->h = h; c->len = len;
     return c;
 }
-static void out_obj(U p, int kind, U w, U h, U len) {
-    if (!p) return;
+static ComTrace *out_obj(U p, int kind, U w, U h, U len) {
+    if (!p) return NULL;
     fprintf(stderr, "[sl][d3d8-trace]   alokasi objek %s %ux%u len=%u\n", kind_name[kind], w, h, len);
-    *(void **)(uintptr_t)p = tobj_new(kind, w, h, len);
+    ComTrace *o = tobj_new(kind, w, h, len);
+    *(void **)(uintptr_t)p = o;
+    return o;
+}
+static U fmt_bytes_pp(U f) {            /* byte per pixel utk format non-kompresi */
+    switch (f) {
+    case 20: return 3;
+    case 21: case 22: case 31: case 34: case 62: case 63: case 64: case 65: case 71: case 75: case 77: case 79: return 4;
+    case 23: case 24: case 25: case 26: case 30: case 40: case 51: case 60: case 61: case 70: case 73: case 80: return 2;
+    default: return (f == 27 || f == 28 || f == 41 || f == 50 || f == 52) ? 1 : 4;
+    }
+}
+static U fmt_pitch(U f, U w) {          /* pitch baris (untuk DXT = pitch baris blok 4x4) */
+    if (f == 0x31545844u) return ((w + 3) / 4 ? (w + 3) / 4 : 1) * 8;
+    if (f >= 0x32545844u && f <= 0x35545844u) return ((w + 3) / 4 ? (w + 3) / 4 : 1) * 16;
+    return w * fmt_bytes_pp(f);
+}
+static U fmt_size(U f, U w, U h) {
+    if (f == 0x31545844u || (f >= 0x32545844u && f <= 0x35545844u)) { U bh = (h + 3) / 4; return fmt_pitch(f, w) * (bh ? bh : 1); }
+    return fmt_pitch(f, w) * h;
+}
+static void fill_desc(U *p, ComTrace *o, U w, U h) {   /* D3DSURFACE_DESC (8 dword) */
+    U f = o->fmt ? o->fmt : 22;
+    p[0] = f; p[1] = 1 /* D3DRTYPE_SURFACE */; p[2] = o->usage; p[3] = o->pool; p[4] = fmt_size(f, w, h);
+    p[5] = 0; p[6] = w; p[7] = h;
 }
 static void *obj_mem(ComTrace *c, U bytes) { if (!c->mem) c->mem = calloc(1, bytes ? bytes : 16); return c->mem; }
 
@@ -877,30 +902,39 @@ static U CDECL_ tdispatch(TCtx *cx, U *a) {
         case 7: p = (U *)(uintptr_t)a[1]; if (p) { memset(p, 0, 212); p[0] = 1; p[22] = p[23] = 2048; p[37] = p[38] = 8;
                                                      p[45] = p[46] = 0xFFFFF; p[47] = 16; } return 0;
         case 8: p = (U *)(uintptr_t)a[1]; if (p) { p[0] = bw; p[1] = bh; p[2] = 60; p[3] = 22; } return 0;
-        case 16: out_obj(a[3], K_SURF, bw, bh, 0); return 0;                     /* GetBackBuffer */
-        case 20: out_obj(a[7], K_TEX, a[1], a[2], 0); return 0;                  /* CreateTexture */
+        case 16: { ComTrace *o = out_obj(a[3], K_SURF, bw, bh, 0); if (o) { o->fmt = 22; o->parent = self; } return 0; } /* GetBackBuffer */
+        case 20: { ComTrace *o = out_obj(a[7], K_TEX, a[1], a[2], 0); if (o) { o->usage = a[4]; o->fmt = a[5]; o->pool = a[6]; } return 0; } /* CreateTexture */
         case 21: out_obj(a[8], K_TEX, a[1], a[2], 0); return 0;                  /* CreateVolumeTexture */
         case 22: out_obj(a[6], K_TEX, a[1], a[1], 0); return 0;                  /* CreateCubeTexture */
         case 23: out_obj(a[5], K_BUF, 0, 0, a[1]); return 0;                     /* CreateVertexBuffer */
         case 24: out_obj(a[5], K_BUF, 0, 0, a[1]); return 0;                     /* CreateIndexBuffer */
-        case 25: out_obj(a[6], K_SURF, a[1], a[2], 0); return 0;                 /* CreateRenderTarget */
-        case 26: out_obj(a[5], K_SURF, a[1], a[2], 0); return 0;                 /* CreateDepthStencilSurface */
-        case 27: out_obj(a[4], K_SURF, a[1], a[2], 0); return 0;                 /* CreateImageSurface */
-        case 32: case 33: out_obj(a[1], K_SURF, bw, bh, 0); return 0;            /* GetRenderTarget / GetDepthStencil */
+        case 25: { ComTrace *o = out_obj(a[6], K_SURF, a[1], a[2], 0); if (o) { o->fmt = a[3]; o->usage = 1; o->parent = self; } return 0; } /* CreateRenderTarget */
+        case 26: { ComTrace *o = out_obj(a[5], K_SURF, a[1], a[2], 0); if (o) { o->fmt = a[3]; o->usage = 2; o->parent = self; } return 0; } /* CreateDepthStencilSurface */
+        case 27: { ComTrace *o = out_obj(a[4], K_SURF, a[1], a[2], 0); if (o) { o->fmt = a[3]; o->pool = 3; o->parent = self; } return 0; } /* CreateImageSurface */
+        case 32: case 33: { ComTrace *o = out_obj(a[1], K_SURF, bw, bh, 0); if (o) { o->fmt = (s == 32) ? 22 : 80; o->parent = self; } return 0; } /* GetRenderTarget / GetDepthStencil */
         case 57: if (a[2]) *(U *)(uintptr_t)a[2] = 1; return 0;                  /* CreateStateBlock token */
         case 60: if (a[2]) *(void **)(uintptr_t)a[2] = NULL; return 0;           /* GetTexture */
         case 75: if (a[3]) *(U *)(uintptr_t)a[3] = 1; return 0;                  /* CreateVertexShader handle */
         case 87: if (a[2]) *(U *)(uintptr_t)a[2] = 1; return 0;                  /* CreatePixelShader handle */
         }
         return 0; }
-    case K_TEX:
-        if (s == 14 && a[2]) { p = (U *)(uintptr_t)a[2]; memset(p, 0, 32); p[6] = self->w; p[7] = self->h; return 0; }
-        if (s == 15) { out_obj(a[2], K_SURF, self->w, self->h, 0); return 0; }
-        if (s == 16 && a[2]) { p = (U *)(uintptr_t)a[2]; p[0] = self->w * 4; p[1] = (U)(uintptr_t)obj_mem(self, self->w * self->h * 4 + 64); return 0; }
-        return 0;
+    case K_TEX: {
+        U lv = a[1] < 12 ? a[1] : 0, lw = self->w >> lv, lh = self->h >> lv; if (!lw) lw = 1; if (!lh) lh = 1;
+        if (s == 14 && a[2]) { fill_desc((U *)(uintptr_t)a[2], self, lw, lh); return 0; }                /* GetLevelDesc */
+        if (s == 15) { lw = self->w >> (a[1] < 12 ? a[1] : 0); lh = self->h >> (a[1] < 12 ? a[1] : 0); if (!lw) lw = 1; if (!lh) lh = 1;
+                       ComTrace *o = out_obj(a[2], K_SURF, lw, lh, 0);                                      /* GetSurfaceLevel */
+                       if (o) { o->parent = self; o->fmt = self->fmt; o->usage = self->usage; o->pool = self->pool; self->refcount++; }
+                       return 0; }
+        if (s == 16 && a[2]) { p = (U *)(uintptr_t)a[2];                                                  /* LockRect */
+                       p[0] = fmt_pitch(self->fmt, self->w); p[1] = (U)(uintptr_t)obj_mem(self, self->w * self->h * 4 + 64); return 0; }
+        return 0; }
     case K_SURF:
-        if (s == 8 && a[1]) { p = (U *)(uintptr_t)a[1]; memset(p, 0, 32); p[6] = self->w; p[7] = self->h; return 0; }
-        if (s == 9 && a[1]) { p = (U *)(uintptr_t)a[1]; p[0] = self->w * 4; p[1] = (U)(uintptr_t)obj_mem(self, self->w * self->h * 4 + 64); return 0; }
+        if (s == 7 && a[2]) {                                                                              /* GetContainer */
+            ComTrace *c = self->parent ? (ComTrace *)self->parent : g_dev_obj;
+            c->refcount++; *(void **)(uintptr_t)a[2] = c; return 0; }
+        if (s == 8 && a[1]) { fill_desc((U *)(uintptr_t)a[1], self, self->w, self->h); return 0; }       /* GetDesc */
+        if (s == 9 && a[1]) { p = (U *)(uintptr_t)a[1];                                                    /* LockRect */
+                       p[0] = fmt_pitch(self->fmt, self->w); p[1] = (U)(uintptr_t)obj_mem(self, self->w * self->h * 4 + 64); return 0; }
         return 0;
     case K_BUF:
         if (s == 11 && a[3]) { *(void **)(uintptr_t)a[3] = obj_mem(self, self->len + 64); return 0; }
