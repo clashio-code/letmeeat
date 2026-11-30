@@ -1139,6 +1139,10 @@ static void *WINAPI w_ov_comment(void *vf, int link) {
 }
 #endif /* CAN_EXEC */
 
+static U WINAPI w_MessageBoxA(U hwnd, const char *text, const char *cap, U type) {
+    (void)hwnd;(void)type; fprintf(stderr, "[sl] MessageBoxA[%s]: %s\n", cap ? cap : "", text ? text : ""); return 1;
+}
+
 #define X(n) { #n, (void *)w_##n }
 Shim g_shims[] = {
     /* KERNEL32 (semua 86 yang diimpor game.exe, termasuk yg baru) */
@@ -1191,9 +1195,6 @@ Shim g_shims[] = {
 #endif
     { NULL, NULL }
 };
-static U WINAPI w_MessageBoxA(U hwnd, const char *text, const char *cap, U type) {
-    (void)hwnd;(void)type; fprintf(stderr, "[sl] MessageBoxA[%s]: %s\n", cap ? cap : "", text ? text : ""); return 1;
-}
 
 /* ------------------------------------------------------------------ */
 /* TEB / PEB                                                           */
