@@ -1,0 +1,136 @@
+name: Test sixseas_loader.c v3 (render GLES2 NYATA aktif - BeginScene/Clear/DrawPrimitive/DrawIndexedPrimitive/Present) - compile + dry-run
+
+# Loader PE32 (x86) untuk "Secrets Of Six Seas" game.exe, tanpa Wine.
+# Turunan dari test-luxor-loader-v20.yml -> v1/v2 (trace-only) -> v3 ini.
+#
+# STATUS v3: backend render D3D8->GLES2 SUNGGUHAN sudah aktif (sebelumnya
+# v1/v2 cuma logging method, window dibuat TANPA GL context sama sekali -
+# itu sebabnya layar selalu hitam walau loader tidak crash dan audio sudah
+# jalan). Di v3: window dibuat DENGAN context GLES2, shader sederhana
+# (meniru fixed-function D3D8: transform MVP + vertex color + 1 tekstur),
+# Clear/BeginScene/EndScene/DrawPrimitive/DrawIndexedPrimitive/Present
+# sekarang benar2 memanggil GLES2 dan SDL_GL_SwapWindow. Texture DXT1/
+# DXT3/DXT5 di-decode manual ke RGBA sebelum di-upload ke GPU.
+#
+# INI MASIH ITERASI PERTAMA backend render - SetRenderState (blend/
+# zenable/alpha test dll) dan SetTextureStageState BELUM dipetakan ke
+# GLES2 (cuma direkam, belum diterapkan), jadi kemungkinan masih ada bug
+# visual (warna/transparansi salah) atau crash baru di tahap ini.
+#
+# Cara pakai:
+# 1. Commit file ini sebagai .github/workflows/test-sixseas-loader-v3.yml
+# 2. Pastikan game/game.exe (dari "Secrets Of Six Seas") sudah ada di repo
+# 3. Run workflow manual lewat tab Actions.
+
+on:
+  workflow_dispatch: {}
+
+jobs:
+  test-loader:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repo (supaya game/game.exe yang sudah di-commit ikut terbaca)
+        uses: actions/checkout@v4
+
+      - name: Install gcc multilib + SDL2 + GLES2 + OpenAL + vorbisfile dev (i386) untuk compile -m32
+        timeout-minutes: 5
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -o Acquire::Retries=2 -o Acquire::http::Timeout=15
+          sudo apt-get install -y gcc-multilib g++-multilib libsdl2-dev:i386 \
+            libgl1-mesa-dev:i386 libgles2-mesa-dev:i386 libopenal-dev:i386 libvorbis-dev:i386 pkg-config
+          sudo apt-get install -y xvfb libgl1-mesa-dri mesa-utils alsa-utils
+
+      - name: Checkout source sixseas_loader.c (sudah ditulis di repo sbg src/sixseas_loader.c)
+        run: |
+          mkdir -p src
+          ls -la src/ || true
+          test -f src/sixseas_loader.c || { echo "!! src/sixseas_loader.c belum ada di repo"; exit 1; }
+          grep -q 'gles2_init' src/sixseas_loader.c || { echo "!! src/sixseas_loader.c belum punya backend GLES2 - ganti dgn v3"; exit 1; }
+          echo "sixseas_loader.c v3 (GLES2 aktif) ditemukan"
+
+      - name: Compile (mode normal, -m32, CAN_EXEC + SDL2 + GLES2 + OpenAL + vorbisfile aktif)
+        timeout-minutes: 3
+        run: |
+          export PKG_CONFIG_PATH=/usr/lib/i386-linux-gnu/pkgconfig:/usr/lib/i386-linux-gnu/pkgconfig/
+          export PKG_CONFIG_LIBDIR=/usr/lib/i386-linux-gnu/pkgconfig
+          SDL_CFLAGS="$(pkg-config --cflags sdl2 2>/dev/null)"
+          SDL_LIBS="$(pkg-config --libs sdl2 2>/dev/null)"
+          if [ -z "$SDL_LIBS" ]; then
+            SDL_CFLAGS=""
+            SDL_LIBS="-L/usr/lib/i386-linux-gnu -lSDL2"
+          fi
+          echo "SDL_CFLAGS=$SDL_CFLAGS"
+          echo "SDL_LIBS=$SDL_LIBS"
+          # -lGLESv2 WAJIB: backend render D3D8->GLES2 (shader, glDrawArrays/Elements dkk) linked langsung.
+          gcc -m32 -O1 -o out_loader src/sixseas_loader.c $SDL_CFLAGS $SDL_LIBS -lGLESv2 -lpthread -ldl
+          echo "Compile OK (mode normal, -m32, SDL2+GLES2+dl linked, OpenAL/vorbisfile via dlopen runtime)"
+          file out_loader
+
+      - name: Compile (mode DRYRUN eksplisit, sebagai pembanding)
+        timeout-minutes: 3
+        run: |
+          gcc -m32 -DDRYRUN -O1 -o out_loader_dry src/sixseas_loader.c -lpthread
+          echo "Compile OK (mode DRYRUN)"
+
+      - name: Jalankan --dry terhadap game.exe asli
+        run: |
+          if [ -f "game/game.exe" ]; then
+            echo "Ketemu game/game.exe, jalankan --dry terhadap exe asli..."
+            ./out_loader --dry --trace game/game.exe
+          else
+            echo "!! game/game.exe tidak ditemukan di repo setelah checkout."
+            exit 1
+          fi
+
+      - name: "Jalankan SUNGGUHAN (bukan --dry) di bawah Xvfb, tangkap log render GLES2"
+        timeout-minutes: 3
+        run: |
+          sudo modprobe snd-dummy 2>/dev/null || echo "snd-dummy tidak tersedia, lanjut tanpa itu"
+          export SDL_AUDIODRIVER=dummy
+          export ALSA_CARD=Dummy
+          Xvfb :99 -screen 0 1024x768x24 &
+          XVFB_PID=$!
+          sleep 2
+          export DISPLAY=:99
+          export LL_TRACE=1
+          cd game
+          set +e
+          timeout --signal=TERM 20s ../out_loader --trace game.exe 2>&1 | tee ../run_trace.log
+          RC=$?
+          set -e
+          echo "exit code loader (124 = dihentikan oleh timeout, itu DIHARAPKAN): $RC"
+          kill "$XVFB_PID" 2>/dev/null || true
+          echo "== cek apakah GL context/shader berhasil dibuat =="
+          grep -E 'GL cfg|gl\] shader siap|semua konfigurasi GL gagal' ../run_trace.log || echo "(tidak ada baris GL - loader mungkin crash sebelum ensure_sdl_window)"
+
+      - name: Upload log run sungguhan
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sixseas-loader-run-trace-log
+          path: run_trace.log
+          retention-days: 30
+
+      - name: Upload binary hasil compile
+        uses: actions/upload-artifact@v4
+        with:
+          name: sixseas-loader-x86-binary-v3
+          path: |
+            out_loader
+            out_loader_dry
+          retention-days: 30
+
+      - name: Summary
+        run: |
+          echo "## Hasil test sixseas_loader.c v3 (GLES2 render aktif)" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Target: semua 146 import ter-shim, 0 kosong." >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "BEDA DARI v1/v2: window SEKARANG dibuat dgn context GLES2 sungguhan," >> "$GITHUB_STEP_SUMMARY"
+          echo "Clear/DrawPrimitive/DrawIndexedPrimitive/Present memanggil GLES2 nyata +" >> "$GITHUB_STEP_SUMMARY"
+          echo "SDL_GL_SwapWindow, texture DXT1/3/5 di-decode ke RGBA. Cek Xvfb hanya" >> "$GITHUB_STEP_SUMMARY"
+          echo "memverifikasi loader TIDAK crash saat membuat GL context di CI (tidak" >> "$GITHUB_STEP_SUMMARY"
+          echo "bisa memverifikasi hasil visual - itu hanya terlihat di device Anbernic" >> "$GITHUB_STEP_SUMMARY"
+          echo "sungguhan via run_sixseas.sh)." >> "$GITHUB_STEP_SUMMARY"
