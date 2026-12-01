@@ -1026,6 +1026,7 @@ static void be_set_rt(ComTrace *surf);
 static void be_free_tex(ComTrace *t);
 static void be_draw(int prim, U primCount, U startVertex, int indexed, const void *idx, int idx32, U idxBase, const uint8_t *up, U upStride);
 #else
+
 static void be_create_device(U w, U h, U depth) { (void)w; (void)h; (void)depth; }
 static void be_reset(U w, U h) { (void)w; (void)h; }
 static void be_present(void) {}
@@ -1578,7 +1579,7 @@ static void ensure_sdl_window(void) {
     fprintf(stderr, "[sl] video driver=%s layar=%dx%d\n", SDL_GetCurrentVideoDriver(), g_scr_w, g_scr_h);
     /* es=0: GL desktop (lewat gl4es). es=1: context GLES2 langsung = fallback terakhir (gl4es tidak tahu context itu). */
     static const struct { int es, r, g, b, a, depth, stencil; } cfg[] = {
-        {0, 8,8,8,8, 24, 8}, {0, 8,8,8,0, 24, 8}, {0, 8,8,8,0, 16, 0}, {0, 5,6,5,0, 16, 0}, {1, 8,8,8,8, 24, 8} };
+        {0, 8,8,8,8, 24, 8}, {0, 8,8,8,0, 24, 8}, {0, 8,8,8,0, 16, 0}, {0, 5,6,5,0, 16, 0}, {1, 8,8,8,8, 24, 8}, {1, 8,8,8,8, 24, 0} };
     const int ncfg = (int)(sizeof cfg / sizeof cfg[0]);
     if (getenv("SL_GLX")) {
         fprintf(stderr, "[sl] mode glX: SDL_CreateWindow (tanpa flag OPENGL)...\n"); fflush(NULL);
@@ -1589,7 +1590,7 @@ static void ensure_sdl_window(void) {
         if (gc) { g_glx = 1; g_glctx = (SDL_GLContext)gc; }
     }
     for (int i = 0; i < ncfg && !g_glctx && !g_glx; i++) {
-        int ci = getenv("SL_ES_FIRST") ? (i + ncfg - 1) % ncfg : i;
+        int ci = getenv("SL_ES_FIRST") ? (i < 2 ? ncfg - 2 + i : i - 2) : i;   /* ES_FIRST: 2 config ES dulu */
         SDL_GL_ResetAttributes();
         if (cfg[ci].es) {
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
@@ -1655,6 +1656,12 @@ static void ensure_sdl_window(void) {
 #define GL_SUBTRACT 0x84E7
 #define GL_DOT3_RGB 0x86AE
 #define GL_DOT3_RGBA 0x86AF
+#endif
+#ifndef GL_SOURCE1_RGB
+#define GL_SOURCE1_RGB 0x8581
+#endif
+#ifndef GL_OPERAND1_RGB
+#define GL_OPERAND1_RGB 0x8591
 #endif
 #ifndef GL_NORMAL_MAP
 #define GL_NORMAL_MAP 0x8511
@@ -2228,6 +2235,7 @@ static void be_draw(int prim, U primCount, U startVertex, int indexed, const voi
     { static int nd; if (nd++ < 12) fprintf(stderr, "[sl][d3d8-gl] draw#%d prim=%d n=%u nv=%u fvf/vs=%08x lit=%d col=%d nrm=%d ns=%d tex0=%p z=%u blend=%u fog=%u\n", nd, prim, ni, nv, g_vs, (int)(g_rs[137] != 0), has_col, has_nrm, ns, (void *)g_tex[0], g_rs[7], g_rs[27], g_rs[28]); fflush(NULL); }
     if (indexed) glDrawElements(prim_gl[prim], (int)ni, GL_UNSIGNED_SHORT, tb_idx);
     else glDrawArrays(prim_gl[prim], 0, (int)nv);
+    { static int ne; if (ne++ < 12) { fprintf(stderr, "[sl][d3d8-gl] draw selesai glError=0x%x\n", glGetError()); fflush(NULL); } }
 }
 
 /* ---------------- clear / present / device ---------------- */
@@ -2298,12 +2306,59 @@ static void be_init_gl(void) {
             (void *)p_glActiveTexture, (void *)p_glClientActiveTexture, (void *)p_glBlendEquation, (void *)p_glGenFramebuffers);
     g_glready = 1; inval_all();
 }
+/* diagnosa SL_GLTEST=1: cek shader GLES langsung + jalur FPE gl4es bertahap (polos / lighting / tekstur / combine) */
+static void gl_selftest(void) {
+    unsigned (*cs)(unsigned) = glfn("glCreateShader");
+    void (*ss)(unsigned, int, const char *const *, const int *) = glfn("glShaderSource");
+    void (*cc)(unsigned) = glfn("glCompileShader");
+    void (*gi)(unsigned, unsigned, int *) = glfn("glGetShaderiv");
+    void (*gl)(unsigned, int, int *, char *) = glfn("glGetShaderInfoLog");
+    fprintf(stderr, "[sl][selftest] fn: create=%p src=%p comp=%p getiv=%p getlog=%p\n", (void *)cs, (void *)ss, (void *)cc, (void *)gi, (void *)gl); fflush(NULL);
+    if (cs && ss && cc && gi && gl) {
+        static const char *vs = "attribute vec4 p; void main(){gl_Position=p;}";
+        static const char *fs = "precision mediump float; void main(){gl_FragColor=vec4(1.0);}";
+        for (int k = 0; k < 2; k++) {
+            unsigned sh = cs(k ? 0x8B30u : 0x8B31u); const char *src = k ? fs : vs; int st = -1, ln = 0; char log[512] = "";
+            ss(sh, 1, &src, NULL); cc(sh); gi(sh, 0x8B81u, &st); gl(sh, 511, &ln, log);
+            fprintf(stderr, "[sl][selftest] shader %s: compile_status=%d err=0x%x log='%s'\n", k ? "fragment" : "vertex", st, glGetError(), log); fflush(NULL);
+        }
+    }
+    static const float tri[12] = { -0.5f,-0.5f,0,1,  0.5f,-0.5f,0,1,  0,0.5f,0,1 };
+    static const float nrm[9] = { 0,0,1, 0,0,1, 0,0,1 };
+    static const float tc[12] = { 0,0,0,1, 1,0,0,1, 0.5f,1,0,1 };
+    glMatrixMode(GL_PROJECTION); glLoadIdentity(); glMatrixMode(GL_MODELVIEW); glLoadIdentity();
+    glDisable(GL_DEPTH_TEST); glDisable(GL_CULL_FACE); glDisable(GL_BLEND);
+    glEnableClientState(GL_VERTEX_ARRAY); glVertexPointer(4, GL_FLOAT, 0, tri);
+    for (int t = 0; t < 5; t++) {
+        static const char *nm[5] = { "polos", "lighting", "tekstur", "lighting+tekstur", "tekstur+COMBINE" };
+        fprintf(stderr, "[sl][selftest] draw %d (%s) mulai...\n", t, nm[t]); fflush(NULL);
+        if (t == 1 || t == 3) { glEnable(GL_LIGHTING); glEnable(GL_LIGHT0); glEnableClientState(GL_NORMAL_ARRAY); glNormalPointer(GL_FLOAT, 0, nrm); }
+        else { glDisable(GL_LIGHTING); glDisableClientState(GL_NORMAL_ARRAY); }
+        if (t >= 2) {
+            if (p_glActiveTexture) p_glActiveTexture(GL_TEXTURE0);
+            glEnable(GL_TEXTURE_2D); glBindTexture(GL_TEXTURE_2D, g_white);
+            if (p_glClientActiveTexture) p_glClientActiveTexture(GL_TEXTURE0);
+            glEnableClientState(GL_TEXTURE_COORD_ARRAY); glTexCoordPointer(4, GL_FLOAT, 0, tc);
+            glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, t == 4 ? (int)GL_COMBINE : (int)GL_MODULATE);
+            if (t == 4) { glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_RGB, GL_MODULATE); glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_RGB, GL_TEXTURE); glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE1_RGB, GL_PRIMARY_COLOR);
+                          glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_RGB, GL_SRC_COLOR); glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND1_RGB, GL_SRC_COLOR);
+                          glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, GL_REPLACE); glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, GL_TEXTURE); glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_ALPHA, GL_SRC_ALPHA); }
+        } else { glDisable(GL_TEXTURE_2D); glDisableClientState(GL_TEXTURE_COORD_ARRAY); }
+        glColor4f(1, 0, 0, 1);
+        glDrawArrays(GL_TRIANGLES, 0, 3);
+        fprintf(stderr, "[sl][selftest] draw %d selesai err=0x%x\n", t, glGetError()); fflush(NULL);
+    }
+    glDisable(GL_LIGHTING); glDisable(GL_TEXTURE_2D); glDisableClientState(GL_NORMAL_ARRAY); glDisableClientState(GL_TEXTURE_COORD_ARRAY);
+    glDisableClientState(GL_VERTEX_ARRAY);
+    fprintf(stderr, "[sl][selftest] selesai, lanjut normal\n"); fflush(NULL);
+}
 static void be_create_device(U w, U h, U depth) {
     (void)depth;
     ensure_sdl_window();
     g_bw = w ? w : 640; g_bh = h ? h : 480; g_win_w = (int)g_bw; g_win_h = (int)g_bh;
     if (g_cx >= 0) { g_cx = g_win_w / 2; g_cy = g_win_h / 2; }
     calc_letterbox(); be_init_gl();
+    if (getenv("SL_GLTEST")) gl_selftest();
     glClearColor(0, 0, 0, 1); glClearDepth(1.0); glClearStencil(0);
     glDepthMask(1); glColorMask(1, 1, 1, 1); glStencilMask(0xFFFFFFFFu);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
