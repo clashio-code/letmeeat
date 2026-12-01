@@ -1337,6 +1337,16 @@ static int r_setup(U stride, const uint8_t *vbase) {
         if (t[1] <= 1) break;
         ComTrace *x = g_tex[s]; if (x && x->kind != K_TEX) x = NULL;
         if (x && flip && rt_texture(&(ComTrace *){0}) == 1 && g_rt->parent == x) x = NULL;   /* jangan sampling target sendiri */
+        /* D3D8: stage tanpa tekstur yang memakai argumen TEXTURE mematikan stage itu
+           dan semua stage di atasnya. Tanpa ini sprite jadi putih (t1=vec4(1) + ADD). */
+        if (s >= 1 && !x) {
+            int ut = ((t[2] & 15) == 2) || ((t[3] & 15) == 2) || ((t[5] & 15) == 2) || ((t[6] & 15) == 2)
+                  || t[1] == 13 || t[1] == 15 || t[4] == 13 || t[4] == 15;
+            if (ut) {
+                static int warned; if (warned++ < 5) fprintf(stderr, "[sl][gl] stage %d tanpa tekstur (cop=%u) -> stage ini dan di atasnya dimatikan\n", s, t[1]);
+                break;
+            }
+        }
         tx[s] = x;
         k.st[s].cop = (uint8_t)t[1]; k.st[s].ca1 = (uint8_t)t[2]; k.st[s].ca2 = (uint8_t)t[3];
         k.st[s].aop = (uint8_t)t[4]; k.st[s].aa1 = (uint8_t)t[5]; k.st[s].aa2 = (uint8_t)t[6];
