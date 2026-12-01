@@ -1,4 +1,11 @@
 /*
+ * v3: BACKEND RENDER D3D8 -> OpenGL 1.x (gl4es) SUDAH ADA. Direct3DCreate8 kini membuat device
+ * sungguhan: window SDL dgn context GL (cara sama spt loader Luxor), tekstur (A8R8G8B8, X8R8G8B8,
+ * R8G8B8, R5G6B5, A1R5G5B5, A4R4G4B4, A8, L8, A8L8, DXT1-5 didekode ke RGBA), vertex FVF + deklarasi
+ * shader (tanpa program), transform/viewport, lighting, fog, blend, alpha test, stencil, texture
+ * stage (GL_COMBINE), texgen, render target (FBO), letterbox ke layar. Vertex/pixel shader program
+ * BELUM didukung (log '!! vertex shader PROGRAMABLE' kalau game memakainya).
+ *
  * sixseas_loader.c - loader PE32 (x86) untuk "Secrets Of Six Seas" game.exe,
  * tanpa Wine. Turunan dari luxor_loader.c v20 (test-luxor-loader-v20.yml),
  * memakai ULANG kerangka yang sudah terbukti jalan untuk Luxor3.exe: PE
@@ -73,41 +80,7 @@
 #include <asm/ldt.h>
 #include <ucontext.h>
 #include <SDL2/SDL.h>
-/* v4: GLES2 TIDAK di-link langsung lagi (-lGLESv2 dihapus dari compile) -
-   box86 di device gagal resolve "libGLESv2.so.2" sbg dependency WAJIB saat
-   startup proses (persis spt pesan "Error loading needed lib libGLESv2.so.2"
-   -> proses mati SEBELUM main() jalan sama sekali, beda dgn OpenAL/vorbisfile
-   yg cuma dlopen lazy dan aman kalau tidak ketemu). Semua simbol gl* di bawah
-   di-resolve manual via dlopen+dlsym (sama persis pola OpenAL), supaya loader
-   tetap bisa START walau nama/versi libGLESv2 di device berbeda - baru gagal
-   (dgn pesan jelas) saat BENAR2 dipanggil kalau libnya tak ketemu. */
-typedef unsigned int GLenum, GLuint, GLbitfield;
-typedef int GLint, GLsizei, GLboolean;
-typedef float GLfloat, GLclampf;
-typedef char GLchar;
-#define GL_COLOR_BUFFER_BIT 0x4000
-#define GL_DEPTH_BUFFER_BIT 0x0100
-#define GL_STENCIL_BUFFER_BIT 0x0400
-#define GL_VERTEX_SHADER 0x8B31
-#define GL_FRAGMENT_SHADER 0x8B30
-#define GL_COMPILE_STATUS 0x8B81
-#define GL_LINK_STATUS 0x8B82
-#define GL_FLOAT 0x1406
-#define GL_UNSIGNED_BYTE 0x1401
-#define GL_UNSIGNED_SHORT 0x1403
-#define GL_TRIANGLES 0x0004
-#define GL_TEXTURE_2D 0x0DE1
-#define GL_TEXTURE0 0x84C0
-#define GL_RGBA 0x1908
-#define GL_TEXTURE_MIN_FILTER 0x2801
-#define GL_TEXTURE_MAG_FILTER 0x2800
-#define GL_TEXTURE_WRAP_S 0x2802
-#define GL_TEXTURE_WRAP_T 0x2803
-#define GL_LINEAR 0x2601
-#define GL_CLAMP_TO_EDGE 0x812F
-#define GL_FALSE 0
-#define GL_TRUE 1
-#define GL_RENDERER 0x1F01
+#include <GL/gl.h>
 #endif
 #ifdef __i386__
 #define WINAPI __attribute__((stdcall))
@@ -788,9 +761,8 @@ typedef struct ComTrace {
     int refcount;
     int kind; U w, h, len; void *mem;   /* dipakai objek D3D8 (tekstur/surface/buffer) */
     void *parent; U fmt, usage, pool;   /* surface -> tekstur induknya; format/usage/pool */
-    void *level[12];                    /* tekstur: surface per mip level (dibuat sekali) */
-    U gltex;                            /* K_TEX: GLuint texture id (0 = belum di-upload ke GPU) */
-    int dirty;                          /* K_SURF: 1 kalau mem berubah sejak terakhir di-upload (diset di Unlock*) */
+    struct ComTrace *level[12];                    /* tekstur: surface per mip level (dibuat sekali) */
+    U nlev, dirty, glid, lvl, lvl_locked, samp_sig, fbo, zrb, rt_alloc, dead;   /* backend GL */
 } ComTrace;
 
 static int g_d3d_log_count;
@@ -902,36 +874,188 @@ static void fill_desc(U *p, ComTrace *o, U w, U h) {   /* D3DSURFACE_DESC (8 dwo
 static void *obj_mem(ComTrace *c, U bytes) { if (!c->mem) c->mem = calloc(1, bytes ? bytes : 16); return c->mem; }
 
 
-
-/* ---------------- state device D3D8 (disimpan supaya method Get* mengembalikan data/objek yang valid) ---------------- */
+/* ---------------- state device D3D8 (disimpan; backend GL membacanya saat Draw) ---------------- */
 static U g_xf[300][16];                 /* VIEW=2, PROJ=3, TEX0-7=16..23, WORLD=256+n */
 static U g_rs[256], g_tss[8][40], g_vp[6], g_mat[17], g_light[16][26], g_lighten[16];
-static void *g_tex[8], *g_stream[16], *g_ib, *g_rt; static U g_stride[16], g_ibbase, g_vs, g_ps;
+static ComTrace *g_tex[8], *g_stream[16], *g_ib, *g_rt;
+static U g_stride[16], g_ibbase, g_vs, g_ps;
 static ComTrace *g_bb, *g_zs;
+static U g_vsconst[96][4];              /* konstanta vertex shader c0..c95 */
+static float f_of(U u) { float f; memcpy(&f, &u, 4); return f; }
+static U u_of(float f) { U u; memcpy(&u, &f, 4); return u; }
 static int xf_idx(U st) {
     if (st == 2) return 0; if (st == 3) return 1;
     if (st >= 16 && st < 24) return 2 + (int)(st - 16);
     if (st >= 256 && st < 256 + 280) return 10 + (int)(st - 256);
     return -1;
 }
+
+/* ---- layout vertex: dari FVF atau dari deklarasi vertex shader D3D8 (D3DVSD_*) ---- */
+/* type: -1 tidak ada, 0..3 = FLOAT1..4, 4 = D3DCOLOR, 5 = UBYTE4, 6 = SHORT2, 7 = SHORT4 */
+typedef struct { int type, stream, off; } VAttr;
+typedef struct { VAttr pos, nrm, dif, spc, tc[8]; int rhw, valid, prog; U fvf_stride; } VLayout;
+#define VS_MAX 64
+static VLayout g_vstab[VS_MAX];
+static int g_vstn;
+static int vt_size(int t) { static const int s[8] = { 4, 8, 12, 16, 4, 4, 4, 8 }; return (t >= 0 && t < 8) ? s[t] : 0; }
+static void layout_clear(VLayout *L) {
+    memset(L, 0, sizeof *L);
+    L->pos.type = L->nrm.type = L->dif.type = L->spc.type = -1;
+    for (int i = 0; i < 8; i++) L->tc[i].type = -1;
+}
+static void layout_from_fvf(U fvf, VLayout *L) {
+    layout_clear(L); L->valid = 1;
+    int off = 0, pos = (int)(fvf & 0xE);
+    if (pos == 4) { L->pos = (VAttr){ 3, 0, 0 }; L->rhw = 1; off = 16; }
+    else if (pos >= 2) { L->pos = (VAttr){ 2, 0, 0 }; off = 12; if (pos >= 6) off += 4 * ((pos - 4) / 2); }
+    if (fvf & 0x10) { L->nrm = (VAttr){ 2, 0, off }; off += 12; }
+    if (fvf & 0x20) off += 4;
+    if (fvf & 0x40) { L->dif = (VAttr){ 4, 0, off }; off += 4; }
+    if (fvf & 0x80) { L->spc = (VAttr){ 4, 0, off }; off += 4; }
+    int nt = (int)((fvf >> 8) & 0xF); if (nt > 8) nt = 8;
+    for (int i = 0; i < nt; i++) {
+        int code = (int)((fvf >> (16 + 2 * i)) & 3), n = code == 0 ? 2 : code == 1 ? 3 : code == 2 ? 4 : 1;
+        L->tc[i] = (VAttr){ n - 1, 0, off }; off += 4 * n;
+    }
+    L->fvf_stride = (U)off;
+}
+static void layout_from_decl(const U *t, VLayout *L, int prog) {
+    layout_clear(L); L->valid = 1; L->prog = prog;
+    int st = 0, off[16] = { 0 };
+    for (int guard = 0; t && guard < 256; guard++) {
+        U v = *t++; if (v == 0xFFFFFFFFu) break;
+        switch (v >> 29) {
+        case 1: st = (int)(v & 0xF); break;
+        case 2: {
+            int reg = (int)(v & 0x1F), ty = (int)((v >> 16) & 0xF); VAttr a = { ty, st, off[st] };
+            if (reg == 0) { L->pos = a; if (ty == 3) L->rhw = 1; }
+            else if (reg == 3) L->nrm = a;
+            else if (reg == 5) L->dif = a;
+            else if (reg == 6) L->spc = a;
+            else if (reg >= 7 && reg <= 14) L->tc[reg - 7] = a;
+            off[st] += vt_size(ty); break; }
+        case 3: off[st] += 4 * (int)((v >> 16) & 0xF); break;
+        case 4: t += (v >> 25) & 0xF; break;      /* D3DVSD_CONST(n) diikuti 4n dword */
+        default: break;
+        }
+    }
+}
+/* layout untuk g_vs saat ini (FVF langsung, atau handle dari CreateVertexShader) */
+static const VLayout *vs_layout(void) {
+    static VLayout cur; static U last = 0xFFFFFFFEu;
+    if (g_vs & 0x80000000u) {
+        U i = (g_vs & 0x7FFFFFFFu) - 1;
+        return i < (U)g_vstn && g_vstab[i].valid ? &g_vstab[i] : NULL;
+    }
+    if (!g_vs) return NULL;
+    if (last != g_vs) { layout_from_fvf(g_vs, &cur); last = g_vs; }
+    return &cur;
+}
+
 static void dev_state_init(U w, U h) {
     for (int i = 0; i < 300; i++) { memset(g_xf[i], 0, 64); g_xf[i][0] = g_xf[i][5] = g_xf[i][10] = g_xf[i][15] = 0x3f800000u; }
-    g_vp[2] = w; g_vp[3] = h; g_vp[5] = 0x3f800000u;
+    memset(g_rs, 0, sizeof g_rs); memset(g_tss, 0, sizeof g_tss);
+    memset(g_mat, 0, sizeof g_mat); memset(g_light, 0, sizeof g_light); memset(g_lighten, 0, sizeof g_lighten);
+    g_rs[7] = 1; g_rs[8] = 3; g_rs[9] = 2; g_rs[14] = 1;                 /* ZENABLE ZWRITE FILL=SOLID SHADE=GOURAUD */
+    g_rs[19] = 2; g_rs[20] = 1; g_rs[22] = 3; g_rs[23] = 4; g_rs[25] = 8; /* SRC=ONE DST=ZERO CULL=CCW ZFUNC=LEQUAL AFUNC=ALWAYS */
+    g_rs[36] = 0; g_rs[37] = u_of(1.0f); g_rs[38] = u_of(1.0f);          /* fog start/end/density */
+    g_rs[53] = g_rs[54] = g_rs[55] = 1; g_rs[56] = 8;                    /* stencil KEEP, ALWAYS */
+    g_rs[58] = g_rs[59] = g_rs[60] = 0xFFFFFFFFu;                        /* stencil mask, write mask, TFACTOR */
+    g_rs[136] = 1; g_rs[137] = 1; g_rs[141] = 1; g_rs[142] = 1;          /* CLIPPING LIGHTING COLORVERTEX LOCALVIEWER */
+    g_rs[145] = 1; g_rs[146] = 2;                                        /* DIFFUSE=COLOR1, SPECULAR=COLOR2 */
+    g_rs[154] = u_of(1.0f); g_rs[155] = u_of(1.0f); g_rs[166] = u_of(64.0f);
+    g_rs[168] = 15; g_rs[171] = 1;                                       /* COLORWRITE=RGBA, BLENDOP=ADD */
+    for (int s = 0; s < 8; s++) {
+        g_tss[s][1] = s == 0 ? 4 : 1; g_tss[s][2] = 2; g_tss[s][3] = 1;  /* COLOROP ARG1=TEXTURE ARG2=CURRENT */
+        g_tss[s][4] = s == 0 ? 2 : 1; g_tss[s][5] = 2; g_tss[s][6] = 1;
+        g_tss[s][11] = (U)s; g_tss[s][13] = g_tss[s][14] = g_tss[s][25] = 1;
+        g_tss[s][16] = g_tss[s][17] = 1; g_tss[s][26] = g_tss[s][27] = 1;
+    }
+    memset(g_vp, 0, sizeof g_vp); g_vp[2] = w; g_vp[3] = h; g_vp[5] = 0x3f800000u;
 }
 static void ret_obj(U pp, void *o) { if (!pp) return; *(void **)(uintptr_t)pp = o; if (o) ((ComTrace *)o)->refcount++; }
+/* slot yang dipegang device (texture/stream/index) menahan 1 referensi */
+static void ref_swap(ComTrace **slot, ComTrace *n) {
+    if (*slot == n) return;
+    if (n) n->refcount++;
+    if (*slot) (*slot)->refcount--;
+    *slot = n;
+}
+
+/* ---- state block (CreateStateBlock / Begin+EndStateBlock): hanya render state, texture stage, texture, vertex shader ---- */
+typedef struct { uint8_t used, rs_f[256], tss_f[8][40], tex_f[8], vs_f; U rs[256], tss[8][40], vs; ComTrace *tex[8]; } SBlock;
+#define SB_MAX 64
+static SBlock g_sb[SB_MAX];
+static int g_sb_rec = -1;
+static void sb_note_rs(U s) { if (g_sb_rec >= 0 && s < 256) { g_sb[g_sb_rec].rs_f[s] = 1; g_sb[g_sb_rec].rs[s] = g_rs[s]; } }
+static void sb_note_tss(U st, U t) { if (g_sb_rec >= 0 && st < 8 && t < 40) { g_sb[g_sb_rec].tss_f[st][t] = 1; g_sb[g_sb_rec].tss[st][t] = g_tss[st][t]; } }
+static void sb_note_tex(U st) { if (g_sb_rec >= 0 && st < 8) { g_sb[g_sb_rec].tex_f[st] = 1; g_sb[g_sb_rec].tex[st] = g_tex[st]; } }
+static void sb_capture(SBlock *b) {
+    for (int i = 0; i < 256; i++) if (b->rs_f[i]) b->rs[i] = g_rs[i];
+    for (int s = 0; s < 8; s++) {
+        for (int t = 0; t < 40; t++) if (b->tss_f[s][t]) b->tss[s][t] = g_tss[s][t];
+        if (b->tex_f[s]) b->tex[s] = g_tex[s];
+    }
+    if (b->vs_f) b->vs = g_vs;
+}
+static void sb_apply(SBlock *b) {
+    for (int i = 0; i < 256; i++) if (b->rs_f[i]) g_rs[i] = b->rs[i];
+    for (int s = 0; s < 8; s++) {
+        for (int t = 0; t < 40; t++) if (b->tss_f[s][t]) g_tss[s][t] = b->tss[s][t];
+        if (b->tex_f[s]) ref_swap(&g_tex[s], b->tex[s]);
+    }
+    if (b->vs_f) g_vs = b->vs;
+}
+static U sb_create_all(void) {
+    for (int i = 0; i < SB_MAX; i++) if (!g_sb[i].used) {
+        SBlock *b = &g_sb[i]; memset(b, 0, sizeof *b); b->used = 1;
+        memset(b->rs_f, 1, sizeof b->rs_f); memset(b->tss_f, 1, sizeof b->tss_f); memset(b->tex_f, 1, sizeof b->tex_f); b->vs_f = 1;
+        sb_capture(b); return (U)(i + 1) | 0x200u;
+    }
+    return 0;
+}
+static SBlock *sb_get(U tok) { U i = (tok & ~0x200u); return (tok & 0x200u) && i >= 1 && i <= SB_MAX && g_sb[i - 1].used ? &g_sb[i - 1] : NULL; }
+
+/* ---- backend GL (didefinisikan di bawah, setelah window SDL) ---- */
+#ifdef CAN_EXEC
+static void be_create_device(U w, U h, U depth);
+static void be_reset(U w, U h);
+static void be_present(void);
+static void be_clear(U count, const I *rects, U flags, U color, U zbits, U stencil);
+static void be_set_rt(ComTrace *surf);
+static void be_free_tex(ComTrace *t);
+static void be_draw(int prim, U primCount, U startVertex, int indexed, const void *idx, int idx32, U idxBase, const uint8_t *up, U upStride);
+#else
+static void be_create_device(U w, U h, U depth) { (void)w; (void)h; (void)depth; }
+static void be_reset(U w, U h) { (void)w; (void)h; }
+static void be_present(void) {}
+static void be_clear(U count, const I *rects, U flags, U color, U zbits, U stencil) { (void)count; (void)rects; (void)flags; (void)color; (void)zbits; (void)stencil; }
+static void be_set_rt(ComTrace *surf) { (void)surf; }
+static void be_free_tex(ComTrace *t) { (void)t; }
+static void be_draw(int prim, U primCount, U startVertex, int indexed, const void *idx, int idx32, U idxBase, const uint8_t *up, U upStride) {
+    (void)prim; (void)primCount; (void)startVertex; (void)indexed; (void)idx; (void)idx32; (void)idxBase; (void)up; (void)upStride; }
+#endif
+
 /* return 1 kalau slot ditangani (hasil di *r) */
 static int dev_state(int s, U *a, ComTrace *self, U *r) {
     U *p; *r = 0;
     switch (s) {
     case 16: case 32: case 31:
-        if (s == 31) { if (a[1]) g_rt = (void *)(uintptr_t)a[1]; return 1; }
+        if (s == 31) { if (a[1]) { g_rt = (ComTrace *)(uintptr_t)a[1]; be_set_rt(g_rt); } return 1; }
         if (!g_bb) { g_bb = tobj_new(K_SURF, self->w, self->h, 0); g_bb->fmt = 22; g_bb->usage = 1; g_bb->parent = self; }
-        ret_obj(s == 16 ? a[3] : a[1], (s == 32 && g_rt) ? g_rt : (void *)g_bb); return 1;
+        ret_obj(s == 16 ? a[3] : a[1], (s == 32 && g_rt) ? (void *)g_rt : (void *)g_bb); return 1;
     case 33:
         if (!g_zs) { g_zs = tobj_new(K_SURF, self->w, self->h, 0); g_zs->fmt = 80; g_zs->usage = 2; g_zs->parent = self; }
         ret_obj(a[1], g_zs); return 1;
     case 37: case 38: { int i = xf_idx(a[1]); p = (U *)(uintptr_t)a[2];
         if (i >= 0 && p) { if (s == 37) memcpy(g_xf[i], p, 64); else memcpy(p, g_xf[i], 64); } return 1; }
+    case 39: { int i = xf_idx(a[1]); p = (U *)(uintptr_t)a[2];       /* MultiplyTransform: baru = M x lama */
+        if (i >= 0 && p) {
+            float m[16], c[16], o[16]; memcpy(m, p, 64); memcpy(c, g_xf[i], 64);
+            for (int rr = 0; rr < 4; rr++) for (int cc = 0; cc < 4; cc++) {
+                float v = 0; for (int k = 0; k < 4; k++) v += m[rr * 4 + k] * c[k * 4 + cc]; o[rr * 4 + cc] = v; }
+            memcpy(g_xf[i], o, 64);
+        } return 1; }
     case 40: if (a[1]) memcpy(g_vp, (void *)(uintptr_t)a[1], 24); return 1;
     case 41: if (a[1]) memcpy((void *)(uintptr_t)a[1], g_vp, 24); return 1;
     case 42: if (a[1]) memcpy(g_mat, (void *)(uintptr_t)a[1], 68); return 1;
@@ -940,281 +1064,36 @@ static int dev_state(int s, U *a, ComTrace *self, U *r) {
     case 45: if (a[1] < 16 && a[2]) memcpy((void *)(uintptr_t)a[2], g_light[a[1]], 104); return 1;
     case 46: if (a[1] < 16) g_lighten[a[1]] = a[2]; return 1;
     case 47: if (a[1] < 16 && a[2]) *(U *)(uintptr_t)a[2] = g_lighten[a[1]]; return 1;
-    case 50: if (a[1] < 256) g_rs[a[1]] = a[2]; return 1;
+    case 50: if (a[1] < 256) { g_rs[a[1]] = a[2]; sb_note_rs(a[1]); } return 1;
     case 51: if (a[1] < 256 && a[2]) *(U *)(uintptr_t)a[2] = g_rs[a[1]]; return 1;
+    case 52: for (int i = 0; i < SB_MAX; i++) if (!g_sb[i].used) { memset(&g_sb[i], 0, sizeof g_sb[i]); g_sb[i].used = 1; g_sb_rec = i; break; } return 1;
+    case 53: if (g_sb_rec >= 0) { if (a[1]) *(U *)(uintptr_t)a[1] = (U)(g_sb_rec + 1) | 0x200u; g_sb_rec = -1; } else if (a[1]) *(U *)(uintptr_t)a[1] = 0; return 1;
+    case 54: { SBlock *b = sb_get(a[1]); if (b) sb_apply(b); return 1; }
+    case 55: { SBlock *b = sb_get(a[1]); if (b) sb_capture(b); return 1; }
+    case 56: { SBlock *b = sb_get(a[1]); if (b) b->used = 0; return 1; }
+    case 57: { U t = sb_create_all(); if (a[2]) *(U *)(uintptr_t)a[2] = t; return 1; }
     case 60: if (a[1] < 8) ret_obj(a[2], g_tex[a[1]]); else if (a[2]) *(void **)(uintptr_t)a[2] = NULL; return 1;
-    case 61: if (a[1] < 8) g_tex[a[1]] = (void *)(uintptr_t)a[2]; return 1;
+    case 61: if (a[1] < 8) { ref_swap(&g_tex[a[1]], (ComTrace *)(uintptr_t)a[2]); sb_note_tex(a[1]); } return 1;
     case 62: if (a[1] < 8 && a[2] < 40 && a[3]) *(U *)(uintptr_t)a[3] = g_tss[a[1]][a[2]]; return 1;
-    case 63: if (a[1] < 8 && a[2] < 40) g_tss[a[1]][a[2]] = a[3]; return 1;
-    case 76: g_vs = a[1]; return 1;
+    case 63: if (a[1] < 8 && a[2] < 40) { g_tss[a[1]][a[2]] = a[3]; sb_note_tss(a[1], a[2]); } return 1;
+    case 64: if (a[1]) *(U *)(uintptr_t)a[1] = 1; return 1;                  /* ValidateDevice: 1 pass */
+    case 76: g_vs = a[1]; if (g_sb_rec >= 0) { g_sb[g_sb_rec].vs_f = 1; g_sb[g_sb_rec].vs = g_vs; } return 1;
     case 77: if (a[1]) *(U *)(uintptr_t)a[1] = g_vs; return 1;
+    case 78: return 1;                                                       /* DeleteVertexShader */
+    case 79: {                                                               /* SetVertexShaderConstant(reg, data, count) */
+        U reg = a[1], n = a[3]; const U *d = (const U *)(uintptr_t)a[2];
+        if (d) for (U i = 0; i < n && reg + i < 96; i++) memcpy(g_vsconst[reg + i], d + 4 * i, 16);
+        return 1; }
     case 88: g_ps = a[1]; return 1;
     case 89: if (a[1]) *(U *)(uintptr_t)a[1] = g_ps; return 1;
-    case 83: if (a[1] < 16) { g_stream[a[1]] = (void *)(uintptr_t)a[2]; g_stride[a[1]] = a[3]; } return 1;
+    case 83: if (a[1] < 16) { ref_swap(&g_stream[a[1]], (ComTrace *)(uintptr_t)a[2]); g_stride[a[1]] = a[3]; } return 1;
     case 84: if (a[1] < 16) { ret_obj(a[2], g_stream[a[1]]); if (a[3]) *(U *)(uintptr_t)a[3] = g_stride[a[1]]; }
              else { if (a[2]) *(void **)(uintptr_t)a[2] = NULL; if (a[3]) *(U *)(uintptr_t)a[3] = 0; } return 1;
-    case 85: g_ib = (void *)(uintptr_t)a[1]; g_ibbase = a[2]; return 1;
+    case 85: ref_swap(&g_ib, (ComTrace *)(uintptr_t)a[1]); g_ibbase = a[2]; return 1;
     case 86: ret_obj(a[1], g_ib); if (a[2]) *(U *)(uintptr_t)a[2] = g_ibbase; return 1;
     }
     return 0;
 }
-
-
-/* ---- Resolver GLES2 via dlopen (lihat komentar panjang di atas blok include - alasan kenapa
-   TIDAK link langsung -lGLESv2 lagi). Satu handle dlopen dicoba beberapa nama lib umum. ---- */
-#ifdef CAN_EXEC
-static void *g_gles2_h;
-static void *gles2_sym(const char *n) {
-    if (!g_gles2_h) {
-        const char *cands[] = { "libGLESv2.so.2", "libGLESv2.so.1", "libGLESv2.so", "libGLESv2.so.0" };
-        for (unsigned i = 0; i < sizeof cands / sizeof *cands && !g_gles2_h; i++)
-            g_gles2_h = dlopen(cands[i], RTLD_NOW | RTLD_GLOBAL);
-        if (!g_gles2_h) fprintf(stderr, "[sl][gl] !! libGLESv2 tidak ketemu (coba .so.2/.so.1/.so/.so.0) - render GLES2 TIDAK akan jalan\n");
-        else fprintf(stderr, "[sl][gl] libGLESv2 dimuat via dlopen\n");
-    }
-    void *f = g_gles2_h ? dlsym(g_gles2_h, n) : NULL;
-    if (!f) fprintf(stderr, "[sl][gl] !! simbol GLES2 tidak ada: %s\n", n);
-    return f;
-}
-#define GLFN0(ret, name) static ret name(void) { typedef ret (*F)(void); static F f; if(!f) f=(F)gles2_sym(#name); if(f) return f(); return (ret)0; }
-#define GLFN0V(name) static void name(void) { typedef void (*F)(void); static F f; if(!f) f=(F)gles2_sym(#name); if(f) f(); }
-#define GLFN1(ret, name, t1) static ret name(t1 a) { typedef ret (*F)(t1); static F f; if(!f) f=(F)gles2_sym(#name); if(f) return f(a); return (ret)0; }
-#define GLFN1V(name, t1) static void name(t1 a) { typedef void (*F)(t1); static F f; if(!f) f=(F)gles2_sym(#name); if(f) f(a); }
-#define GLFN2V(name, t1, t2) static void name(t1 a, t2 b) { typedef void (*F)(t1,t2); static F f; if(!f) f=(F)gles2_sym(#name); if(f) f(a,b); }
-#define GLFN3V(name, t1, t2, t3) static void name(t1 a, t2 b, t3 c) { typedef void (*F)(t1,t2,t3); static F f; if(!f) f=(F)gles2_sym(#name); if(f) f(a,b,c); }
-#define GLFN4V(name, t1, t2, t3, t4) static void name(t1 a, t2 b, t3 c, t4 d) { typedef void (*F)(t1,t2,t3,t4); static F f; if(!f) f=(F)gles2_sym(#name); if(f) f(a,b,c,d); }
-#define GLFN5V(name, t1, t2, t3, t4, t5) static void name(t1 a, t2 b, t3 c, t4 d, t5 e) { typedef void (*F)(t1,t2,t3,t4,t5); static F f; if(!f) f=(F)gles2_sym(#name); if(f) f(a,b,c,d,e); }
-#define GLFN6V(name, t1, t2, t3, t4, t5, t6) static void name(t1 a, t2 b, t3 c, t4 d, t5 e, t6 g) { typedef void (*F)(t1,t2,t3,t4,t5,t6); static F f; if(!f) f=(F)gles2_sym(#name); if(f) f(a,b,c,d,e,g); }
-#define GLFN9V(name, t1,t2,t3,t4,t5,t6,t7,t8,t9) static void name(t1 a,t2 b,t3 c,t4 d,t5 e,t6 g,t7 h,t8 i,t9 j) { typedef void (*F)(t1,t2,t3,t4,t5,t6,t7,t8,t9); static F f; if(!f) f=(F)gles2_sym(#name); if(f) f(a,b,c,d,e,g,h,i,j); }
-
-GLFN1V(glClear, GLbitfield)
-GLFN4V(glClearColor, GLfloat, GLfloat, GLfloat, GLfloat)
-GLFN1V(glClearDepthf, GLfloat)
-GLFN1V(glClearStencil, GLint)
-static void glShaderSource(GLuint shader, GLsizei count, const char **string, const GLint *length) {
-    typedef void (*F)(GLuint, GLsizei, const char **, const GLint *); static F f;
-    if (!f) f = (F)gles2_sym("glShaderSource"); if (f) f(shader, count, string, length);
-}
-GLFN1V(glCompileShader, GLuint)
-GLFN1(GLuint, glCreateShader, GLenum)
-static void glGetShaderiv(GLuint shader, GLenum pname, GLint *params) {
-    typedef void (*F)(GLuint, GLenum, GLint *); static F f; if (!f) f = (F)gles2_sym("glGetShaderiv"); if (f) f(shader, pname, params);
-}
-static void glGetShaderInfoLog(GLuint shader, GLsizei bufSize, GLsizei *length, char *infoLog) {
-    typedef void (*F)(GLuint, GLsizei, GLsizei *, char *); static F f;
-    if (!f) f = (F)gles2_sym("glGetShaderInfoLog"); if (f) f(shader, bufSize, length, infoLog);
-}
-GLFN0(GLuint, glCreateProgram)
-GLFN2V(glAttachShader, GLuint, GLuint)
-static void glBindAttribLocation(GLuint program, GLuint index, const char *name) {
-    typedef void (*F)(GLuint, GLuint, const char *); static F f;
-    if (!f) f = (F)gles2_sym("glBindAttribLocation"); if (f) f(program, index, name);
-}
-GLFN1V(glLinkProgram, GLuint)
-static void glGetProgramiv(GLuint program, GLenum pname, GLint *params) {
-    typedef void (*F)(GLuint, GLenum, GLint *); static F f; if (!f) f = (F)gles2_sym("glGetProgramiv"); if (f) f(program, pname, params);
-}
-static void glGetProgramInfoLog(GLuint program, GLsizei bufSize, GLsizei *length, char *infoLog) {
-    typedef void (*F)(GLuint, GLsizei, GLsizei *, char *); static F f;
-    if (!f) f = (F)gles2_sym("glGetProgramInfoLog"); if (f) f(program, bufSize, length, infoLog);
-}
-static GLint glGetUniformLocation(GLuint program, const char *name) {
-    typedef GLint (*F)(GLuint, const char *); static F f; if (!f) f = (F)gles2_sym("glGetUniformLocation"); return f ? f(program, name) : -1;
-}
-static const char *glGetString_real(GLenum name) {
-    typedef const char *(*F)(GLenum); static F f; if (!f) f = (F)gles2_sym("glGetString"); return f ? f(name) : NULL;
-}
-#define glGetString glGetString_real
-GLFN1V(glUseProgram, GLuint)
-static void glUniformMatrix4fv(GLint location, GLsizei count, GLboolean transpose, const GLfloat *value) {
-    typedef void (*F)(GLint, GLsizei, GLboolean, const GLfloat *); static F f;
-    if (!f) f = (F)gles2_sym("glUniformMatrix4fv"); if (f) f(location, count, transpose, value);
-}
-GLFN2V(glUniform1f, GLint, GLfloat)
-GLFN2V(glUniform1i, GLint, GLint)
-GLFN1V(glActiveTexture, GLenum)
-GLFN2V(glBindTexture, GLenum, GLuint)
-static void glGenTextures(GLsizei n, GLuint *textures) {
-    typedef void (*F)(GLsizei, GLuint *); static F f; if (!f) f = (F)gles2_sym("glGenTextures"); if (f) f(n, textures);
-}
-GLFN3V(glTexParameteri, GLenum, GLenum, GLint)
-static void glTexImage2D(GLenum target, GLint level, GLint internalformat, GLsizei width, GLsizei height,
-                          GLint border, GLenum format, GLenum type, const void *pixels) {
-    typedef void (*F)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *); static F f;
-    if (!f) f = (F)gles2_sym("glTexImage2D"); if (f) f(target, level, internalformat, width, height, border, format, type, pixels);
-}
-GLFN1V(glEnableVertexAttribArray, GLuint)
-GLFN1V(glDisableVertexAttribArray, GLuint)
-static void glVertexAttribPointer(GLuint index, GLint size, GLenum type, GLboolean normalized, GLsizei stride, const void *pointer) {
-    typedef void (*F)(GLuint, GLint, GLenum, GLboolean, GLsizei, const void *); static F f;
-    if (!f) f = (F)gles2_sym("glVertexAttribPointer"); if (f) f(index, size, type, normalized, stride, pointer);
-}
-GLFN3V(glDrawArrays, GLenum, GLint, GLsizei)
-static void glDrawElements(GLenum mode, GLsizei count, GLenum type, const void *indices) {
-    typedef void (*F)(GLenum, GLsizei, GLenum, const void *); static F f;
-    if (!f) f = (F)gles2_sym("glDrawElements"); if (f) f(mode, count, type, indices);
-}
-GLFN4V(glViewport, GLint, GLint, GLsizei, GLsizei)
-#endif /* CAN_EXEC */
-
-#ifdef CAN_EXEC
-/* ================================================================== */
-/* BACKEND RENDER GLES2 - v3: SEBELUMNYA state D3D8 (transform, render  */
-/* state, stream source, texture slot) sudah lengkap direkam (lihat     */
-/* dev_state di atas), TAPI tidak pernah dipakai utk menggambar apa pun */
-/* ke GPU - makanya window selalu hitam walau loader tidak crash. Di    */
-/* sini ditambahkan shader GLES2 sederhana (GLES2 tidak punya fixed-    */
-/* function spt GL1.1) + hook nyata ke BeginScene/EndScene/Clear/       */
-/* DrawPrimitive/DrawIndexedPrimitive/Present, memakai data state yang  */
-/* SUDAH direkam di atas (g_xf utk transform, g_rs utk render state,    */
-/* g_tex utk texture slot, g_stream/g_ib utk vertex/index aktif).       */
-/* ================================================================== */
-static GLuint g_prog, g_cur_gltex_check;
-static GLint g_loc_mvp, g_loc_usetex, g_loc_usecol;
-static int g_scene_active;
-
-static void mat4_mul(float *r, const float *a, const float *b) {
-    float t[16];
-    for (int c = 0; c < 4; c++) for (int row = 0; row < 4; row++)
-        t[c*4+row] = a[0*4+row]*b[c*4+0] + a[1*4+row]*b[c*4+1] + a[2*4+row]*b[c*4+2] + a[3*4+row]*b[c*4+3];
-    memcpy(r, t, sizeof t);
-}
-/* g_xf: idx 0=VIEW, 1=PROJ, 10+n=WORLD matrix n (game biasa cuma pakai WORLD 0) */
-static void mat4_mvp(float *out) {
-    float wv[16]; mat4_mul(wv, (float *)g_xf[0], (float *)g_xf[10]); mat4_mul(out, (float *)g_xf[1], wv);
-}
-static GLuint gl_compile(GLenum type, const char *src) {
-    GLuint s = glCreateShader(type); glShaderSource(s, 1, &src, NULL); glCompileShader(s);
-    GLint ok = 0; glGetShaderiv(s, GL_COMPILE_STATUS, &ok);
-    if (!ok) { char log[512]; glGetShaderInfoLog(s, sizeof log, NULL, log); fprintf(stderr, "[sl][gl] shader compile gagal: %s\n", log); }
-    return s;
-}
-static void gles2_init(void) {
-    if (g_prog) return;
-    static const char *vs =
-        "attribute vec3 aPos; attribute vec2 aUV; attribute vec4 aCol;\n"
-        "uniform mat4 uMVP; varying vec2 vUV; varying vec4 vCol;\n"
-        "void main() { gl_Position = uMVP * vec4(aPos,1.0); vUV = aUV; vCol = aCol; }\n";
-    static const char *fs =
-        "precision mediump float; varying vec2 vUV; varying vec4 vCol;\n"
-        "uniform sampler2D uTex; uniform float uUseTex; uniform float uUseCol;\n"
-        "void main() {\n"
-        "  vec4 c = mix(vec4(1.0), vCol, uUseCol);\n"
-        "  vec4 t = mix(vec4(1.0), texture2D(uTex, vUV), uUseTex);\n"
-        "  gl_FragColor = c * t;\n"
-        "}\n";
-    GLuint v = gl_compile(GL_VERTEX_SHADER, vs), f = gl_compile(GL_FRAGMENT_SHADER, fs);
-    g_prog = glCreateProgram(); glAttachShader(g_prog, v); glAttachShader(g_prog, f);
-    glBindAttribLocation(g_prog, 0, "aPos"); glBindAttribLocation(g_prog, 1, "aUV"); glBindAttribLocation(g_prog, 2, "aCol");
-    glLinkProgram(g_prog);
-    GLint ok = 0; glGetProgramiv(g_prog, GL_LINK_STATUS, &ok);
-    if (!ok) { char log[512]; glGetProgramInfoLog(g_prog, sizeof log, NULL, log); fprintf(stderr, "[sl][gl] link gagal: %s\n", log); }
-    g_loc_mvp = glGetUniformLocation(g_prog, "uMVP");
-    g_loc_usetex = glGetUniformLocation(g_prog, "uUseTex");
-    g_loc_usecol = glGetUniformLocation(g_prog, "uUseCol");
-    fprintf(stderr, "[sl][gl] shader siap, program=%u renderer=%s\n", g_prog, (const char *)glGetString(GL_RENDERER));
-}
-
-/* ---- Decode DXT1/DXT3/DXT5 (BC1/2/3) ke RGBA8 - dipakai saat upload tekstur ke GL. ---- */
-static void dxt_decode_block_colors(const uint8_t *blk, uint32_t out[16]) {
-    uint16_t c0 = blk[0] | (blk[1] << 8), c1 = blk[2] | (blk[3] << 8);
-    uint8_t r0=(c0>>11&31)*255/31, g0=(c0>>5&63)*255/63, b0=(c0&31)*255/31;
-    uint8_t r1=(c1>>11&31)*255/31, g1=(c1>>5&63)*255/63, b1=(c1&31)*255/31;
-    uint8_t pal[4][3] = {{r0,g0,b0},{r1,g1,b1},
-        {(uint8_t)((2*r0+r1)/3),(uint8_t)((2*g0+g1)/3),(uint8_t)((2*b0+b1)/3)},
-        {(uint8_t)((r0+2*r1)/3),(uint8_t)((g0+2*g1)/3),(uint8_t)((b0+2*b1)/3)}};
-    U idx = blk[4] | (blk[5]<<8) | (blk[6]<<16) | (blk[7]<<24);
-    for (int i = 0; i < 16; i++) { int p = (idx >> (i*2)) & 3; out[i] = pal[p][0] | (pal[p][1]<<8) | (pal[p][2]<<16) | 0xFF000000u; }
-}
-static uint8_t *decode_texture_rgba(const uint8_t *src, U w, U h, U fmt) {
-    uint8_t *out = calloc((size_t)w * h, 4); if (!out) return NULL;
-    if (fmt == 0x31545844u || fmt == 0x33545844u || fmt == 0x35545844u) { /* DXT1/3/5 */
-        int bw = (w + 3) / 4, bh = (h + 3) / 4;
-        int bsz = (fmt == 0x31545844u) ? 8 : 16;
-        const uint8_t *p = src;
-        for (int by = 0; by < bh; by++) for (int bx = 0; bx < bw; bx++, p += bsz) {
-            uint32_t px[16];
-            if (fmt == 0x31545844u) dxt_decode_block_colors(p, px);
-            else {
-                dxt_decode_block_colors(p + 8, px);
-                if (fmt == 0x35545844u) {
-                    uint8_t a0 = p[0], a1 = p[1]; uint64_t abits = 0; for (int k=0;k<6;k++) abits |= (uint64_t)p[2+k] << (8*k);
-                    uint8_t apal[8]; apal[0]=a0; apal[1]=a1;
-                    if (a0 > a1) for (int k=2;k<8;k++) apal[k] = (uint8_t)(((8-k)*a0 + (k-1)*a1)/7);
-                    else { for (int k=2;k<6;k++) apal[k] = (uint8_t)(((6-k)*a0 + (k-1)*a1)/5); apal[6]=0; apal[7]=255; }
-                    for (int i=0;i<16;i++) { int ai = (abits >> (i*3)) & 7; px[i] = (px[i] & 0xFFFFFFu) | ((U)apal[ai] << 24); }
-                } else {
-                    for (int i=0;i<16;i++) { int nib = (p[i/2] >> ((i&1)*4)) & 0xF; px[i] = (px[i] & 0xFFFFFFu) | ((U)(nib*17) << 24); }
-                }
-            }
-            for (int yy = 0; yy < 4; yy++) for (int xx = 0; xx < 4; xx++) {
-                U px_x = bx*4+xx, px_y = by*4+yy; if (px_x >= w || px_y >= h) continue;
-                memcpy(out + (px_y*w+px_x)*4, &px[yy*4+xx], 4);
-            }
-        }
-    } else if (fmt == 21 || fmt == 22 || fmt == 20) { /* A8R8G8B8 / X8R8G8B8 / R8G8B8 -> swap ke RGBA */
-        U bpp = fmt == 20 ? 3 : 4;
-        for (U y = 0; y < h; y++) for (U x = 0; x < w; x++) {
-            const uint8_t *s = src + (y * w + x) * bpp; uint8_t *d = out + (y * w + x) * 4;
-            d[0] = s[2]; d[1] = s[1]; d[2] = s[0]; d[3] = bpp == 4 ? s[3] : 0xFF;
-        }
-    } else {
-        /* format tak dikenal: isi abu-abu terang drpd hitam polos, supaya kelihatan ADA tekstur
-           (walau salah warna) drpd objek jadi tak terlihat sama sekali di layar. */
-        memset(out, 0xC0, (size_t)w * h * 4);
-    }
-    return out;
-}
-
-/* Upload ulang tekstur ke GL kalau dirty (mem surface level-0 berubah sejak terakhir upload). */
-static void tex_ensure_uploaded(ComTrace *t) {
-    if (!t) return;
-    ComTrace *lvl0 = (ComTrace *)t->level[0];
-    if (!lvl0 || !lvl0->mem) return;
-    if (t->gltex && !lvl0->dirty) return;
-    if (!t->gltex) glGenTextures(1, &t->gltex);
-    glBindTexture(GL_TEXTURE_2D, t->gltex);
-    uint8_t *rgba = decode_texture_rgba(lvl0->mem, t->w, t->h, t->fmt);
-    if (rgba) {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, t->w, t->h, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
-        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-        free(rgba);
-    }
-    lvl0->dirty = 0;
-}
-
-/* Gambar dari client-side vertex buffer (FVF umum: 0x112=XYZ+TEX1 20 byte/vtx,
-   0x142=XYZ+DIFFUSE+TEX1 24 byte/vtx). g_stream[0]/g_stride[0] = stream aktif,
-   diisi oleh SetStreamSource (case 83 di dev_state). */
-static void gl_draw(U fvf, U start_vtx, U vtx_count, const uint16_t *idx, U idx_count) {
-    void *vb = g_stream[0]; U stride = g_stride[0] ? g_stride[0] : 20;
-    ComTrace *vbo = (ComTrace *)vb; if (!vbo || !vbo->mem) return;
-    gles2_init(); glUseProgram(g_prog);
-    float mvp[16]; mat4_mvp(mvp); glUniformMatrix4fv(g_loc_mvp, 1, GL_FALSE, mvp);
-    int has_diffuse = (fvf & 0x40) != 0, has_tex1 = (fvf & 0x100) != 0;
-    U off_diffuse = 12, off_tex = has_diffuse ? 16 : 12;
-    glUniform1f(g_loc_usecol, has_diffuse ? 1.0f : 0.0f);
-    ComTrace *tex = (ComTrace *)g_tex[0];
-    glUniform1f(g_loc_usetex, (has_tex1 && tex) ? 1.0f : 0.0f);
-    if (has_tex1 && tex) { tex_ensure_uploaded(tex); glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D, tex->gltex); glUniform1i(glGetUniformLocation(g_prog, "uTex"), 0); }
-    const uint8_t *base = (const uint8_t *)vbo->mem + start_vtx * stride;
-    glEnableVertexAttribArray(0); glVertexAttribPointer(0, 3, GL_FLOAT, GL_FALSE, stride, base);
-    if (has_diffuse) { glEnableVertexAttribArray(2); glVertexAttribPointer(2, 4, GL_UNSIGNED_BYTE, GL_TRUE, stride, base + off_diffuse); }
-    else glDisableVertexAttribArray(2);
-    if (has_tex1) { glEnableVertexAttribArray(1); glVertexAttribPointer(1, 2, GL_FLOAT, GL_FALSE, stride, base + off_tex); }
-    else glDisableVertexAttribArray(1);
-    if (idx) glDrawElements(GL_TRIANGLES, idx_count, GL_UNSIGNED_SHORT, idx);
-    else glDrawArrays(GL_TRIANGLES, 0, vtx_count);
-    glDisableVertexAttribArray(0); glDisableVertexAttribArray(1); glDisableVertexAttribArray(2);
-}
-
-
-
-
-#endif /* CAN_EXEC */
 
 /* ---- v2: log ringkas. Detail per panggilan hanya utk 3 frame pertama; sesudah
    itu hanya nilai BARU ([d3d8-new]) + hitungan berkala ([d3d8-stat]). ---- */
@@ -1264,17 +1143,26 @@ static void d3d_stat(void) {
 #ifdef CAN_EXEC
 static void input_pump(void);
 static U ms_now(void);
-static SDL_Window *g_win;
 #endif
+static void fill_caps(U *p) {                 /* D3DCAPS8 = 212 byte (53 dword) */
+    memset(p, 0, 212);
+    p[0] = 1; p[2] = 0x20000; p[3] = 0x80000; p[5] = 0x80000001u;
+    p[7] = 0x9AFF0; p[8] = 0x8F2; p[9] = 0x4190; p[10] = 0xFF; p[11] = p[12] = 0x1FFF; p[13] = 0xFF;
+    p[14] = 0x84208; p[15] = 0x4485; p[16] = 0x03030300u; p[19] = 0x1F; p[21] = 0xF;
+    p[22] = p[23] = 2048; p[24] = 256; p[25] = 8192; p[26] = 2048; p[27] = 1;
+    p[28] = u_of(1e10f); p[29] = p[30] = u_of(-8192.0f); p[31] = p[32] = u_of(8192.0f);
+    p[34] = 0xFF; p[35] = 8; p[36] = 0x9FFFFF; p[37] = p[38] = 4; p[39] = 0x3B; p[40] = 8;
+    p[44] = u_of(64.0f); p[45] = p[46] = 0xFFFFF; p[47] = 16; p[48] = 256;
+}
+
 static void d3d_present(void) {
     g_frame++;
     if (g_frame == 1 || g_frame == 10 || g_frame == 100 || g_frame % 600 == 0) d3d_stat();
 #ifdef CAN_EXEC
-    if (g_win) { SDL_GL_SwapWindow(g_win); }   /* v3: TAMPILKAN frame yg baru digambar ke layar - sebelumnya tidak pernah di-swap */
     input_pump();                                    /* supaya SELECT+START tetap jalan */
     static U last, beat; U now = ms_now();
     if (now - beat >= 2000) { fprintf(stderr, "[sl][d3d8-beat] frame=%u t=%u ms\n", g_frame, now); beat = now; }
-    if (now - last < 16) usleep((16 - (now - last)) * 1000);   /* ~60 fps, tidak ada vsync nyata */
+    if (now - last < 16) usleep((16 - (now - last)) * 1000);   /* batas atas ~60 fps (di atas vsync swap) */
     last = ms_now();
 #endif
 }
@@ -1290,6 +1178,53 @@ static void lock_fill(ComTrace *o, U w, U h, U *lr, const I *rect) {
     }
     lr[0] = pitch; lr[1] = (U)(uintptr_t)(m + off);
 }
+static int fmt_is_dxt(U f) { return f == 0x31545844u || (f >= 0x32545844u && f <= 0x35545844u); }
+
+/* surface level ke-n dari sebuah tekstur (dibuat sekali) */
+static ComTrace *tex_level(ComTrace *t, U n) {
+    if (n >= 12) n = 0;
+    ComTrace *o = t->level[n];
+    if (!o) {
+        U lw = t->w >> n, lh = t->h >> n; if (!lw) lw = 1; if (!lh) lh = 1;
+        o = tobj_new(K_SURF, lw, lh, 0); o->parent = t; o->fmt = t->fmt; o->usage = t->usage; o->pool = t->pool; o->lvl = n;
+        t->level[n] = o;
+    }
+    return o;
+}
+static void tex_touch(ComTrace *s) {          /* surface dikunci/ditulis -> tekstur induk perlu upload ulang */
+    ComTrace *t = (ComTrace *)s->parent;
+    if (t && t->kind == K_TEX) { t->dirty = 1; t->lvl_locked |= 1u << (s->lvl < 12 ? s->lvl : 0); }
+}
+/* salin isi surface (CopyRects); rect = RECT sumber atau NULL (seluruhnya) */
+static void surf_copy(ComTrace *src, ComTrace *dst, const I *r, I dx, I dy) {
+    U f = src->fmt ? src->fmt : 22;
+    if (!dst->fmt) dst->fmt = f;
+    if ((dst->fmt ? dst->fmt : 22) != f) { static int n; if (n++ < 5) fprintf(stderr, "[sl][d3d8-trace]   CopyRects format beda (%u -> %u): dilewati\n", f, dst->fmt); return; }
+    uint8_t *sm = obj_mem(src, src->w * src->h * 4 + 64), *dm = obj_mem(dst, dst->w * dst->h * 4 + 64);
+    if (fmt_is_dxt(f)) { memcpy(dm, sm, fmt_size(f, src->w, src->h)); tex_touch(dst); return; }
+    I l = 0, t = 0, rr = (I)src->w, b = (I)src->h;
+    if (r) { l = r[0]; t = r[1]; rr = r[2]; b = r[3]; } else { dx = 0; dy = 0; }
+    if (l < 0 || t < 0 || rr > (I)src->w || b > (I)src->h || l >= rr || t >= b || dx < 0 || dy < 0) return;
+    U bpp = fmt_bytes_pp(f), sp = fmt_pitch(f, src->w), dp = fmt_pitch(f, dst->w);
+    U rw = (U)(rr - l); if ((U)dx + rw > dst->w) rw = dst->w - (U)dx;
+    for (I y = t; y < b && (U)(dy + y - t) < dst->h; y++)
+        memcpy(dm + (U)(dy + y - t) * dp + (U)dx * bpp, sm + (U)y * sp + (U)l * bpp, rw * bpp);
+    tex_touch(dst);
+}
+static void obj_free_res(ComTrace *o) {
+    if (o->dead || o->kind == K_D3D || o->kind == K_DEV) return;
+    if (o->kind == K_TEX) {
+        be_free_tex(o);
+        for (int i = 0; i < 12; i++) if (o->level[i]) { free(o->level[i]->mem); o->level[i]->mem = NULL; o->level[i]->dead = 1; }
+    }
+    free(o->mem); o->mem = NULL; o->dead = 1;
+}
+static U obj_release(ComTrace *o) {
+    o->refcount--;
+    if (o->kind == K_SURF && o->parent && ((ComTrace *)o->parent)->kind == K_TEX) obj_release((ComTrace *)o->parent);
+    else if (o->refcount <= 0 && (o->kind == K_TEX || o->kind == K_BUF || (o->kind == K_SURF && o != g_bb && o != g_zs && o->parent == g_dev_obj))) obj_free_res(o);
+    return (U)(o->refcount > 0 ? o->refcount : 0);
+}
 
 /* dipanggil dari thunk (cdecl): a[0]=this, a[1..]=argumen asli game */
 static U CDECL_ tdispatch(TCtx *cx, U *a) {
@@ -1303,10 +1238,11 @@ static U CDECL_ tdispatch(TCtx *cx, U *a) {
     }
     g_calls[k][s]++;
     if (k == K_DEV) d3d_survey(s, cx->name, a);
-    if (k == K_DEV && s == 15) { d3d_present(); return 0; }
+    if (k == K_DEV && s == 15) { be_present(); d3d_present(); return 0; }
     if (s == 0) { if (a[2]) *(void **)(uintptr_t)a[2] = self; self->refcount++; return 0; }
     if (s == 1) return (U)++self->refcount;
-    if (s == 2) { self->refcount--; return (U)(self->refcount > 0 ? self->refcount : 0); }
+    if (s == 2) return obj_release(self);
+    if (s == 3 && k != K_D3D && k != K_DEV) { if (a[1]) { *(void **)(uintptr_t)a[1] = g_dev_obj; g_dev_obj->refcount++; } return 0; }  /* GetDevice */
     U *p;
     switch (k) {
     case K_D3D:
@@ -1317,10 +1253,7 @@ static U CDECL_ tdispatch(TCtx *cx, U *a) {
         case 8: p = (U *)(uintptr_t)a[s == 7 ? 3 : 2];     /* GetAdapterDisplayMode */
                 if (p) { p[0] = 640; p[1] = 480; p[2] = 60; p[3] = 22; /* X8R8G8B8 */ }
                 return 0;
-        case 13: p = (U *)(uintptr_t)a[3];                 /* GetDeviceCaps (D3DCAPS8 = 212 byte) */
-                if (p) { memset(p, 0, 212); p[0] = 1; p[22] = p[23] = 2048; p[37] = p[38] = 8;
-                         p[45] = p[46] = 0xFFFFF; p[47] = 16; }
-                return 0;
+        case 13: p = (U *)(uintptr_t)a[3]; if (p) fill_caps(p); return 0;   /* GetDeviceCaps */
         case 14: return 1;                                 /* GetAdapterMonitor */
         case 15: {                                         /* CreateDevice */
             U *pp = (U *)(uintptr_t)a[5];
@@ -1328,6 +1261,8 @@ static U CDECL_ tdispatch(TCtx *cx, U *a) {
                             pp[0], pp[1], pp[2], pp[3], pp[4], pp[5], pp[6], pp[7], pp[8], pp[9], pp[10]);
             if (pp) { g_dev_obj->w = pp[0]; g_dev_obj->h = pp[1]; }
             dev_state_init(g_dev_obj->w, g_dev_obj->h);
+            g_rs[7] = (pp && pp[8]) ? 1 : 0;               /* ZENABLE default = ada auto depth/stencil */
+            be_create_device(g_dev_obj->w, g_dev_obj->h, pp ? pp[8] : 1);
             fprintf(stderr, "[sl][d3d8-trace]   CreateDevice -> D3D_OK, device=%p\n", (void *)g_dev_obj);
             if (a[6]) *(void **)(uintptr_t)a[6] = g_dev_obj;
             return 0; }
@@ -1339,77 +1274,106 @@ static U CDECL_ tdispatch(TCtx *cx, U *a) {
         switch (s) {
         case 4: return 64u << 20;                          /* GetAvailableTextureMem */
         case 6: if (a[1]) *(void **)(uintptr_t)a[1] = g_d3d_obj; return 0;
-        case 7: p = (U *)(uintptr_t)a[1]; if (p) { memset(p, 0, 212); p[0] = 1; p[22] = p[23] = 2048; p[37] = p[38] = 8;
-                                                     p[45] = p[46] = 0xFFFFF; p[47] = 16; } return 0;
+        case 7: p = (U *)(uintptr_t)a[1]; if (p) fill_caps(p); return 0;
         case 8: p = (U *)(uintptr_t)a[1]; if (p) { p[0] = bw; p[1] = bh; p[2] = 60; p[3] = 22; } return 0;
-        case 16: { ComTrace *o = out_obj(a[3], K_SURF, bw, bh, 0); if (o) { o->fmt = 22; o->parent = self; } return 0; } /* GetBackBuffer */
-        case 20: { ComTrace *o = out_obj(a[7], K_TEX, a[1], a[2], 0); if (o) { o->usage = a[4]; o->fmt = a[5]; o->pool = a[6]; } return 0; } /* CreateTexture */
-        case 21: out_obj(a[8], K_TEX, a[1], a[2], 0); return 0;                  /* CreateVolumeTexture */
-        case 22: out_obj(a[6], K_TEX, a[1], a[1], 0); return 0;                  /* CreateCubeTexture */
-        case 23: { ComTrace *o = out_obj(a[5], K_BUF, 0, 0, a[1]); if (o) o->fmt = a[3]; return 0; } /* CreateVertexBuffer: a[3]=FVF, disimpan di field fmt (dipakai lg G_BUF) */
-        case 24: out_obj(a[5], K_BUF, 0, 0, a[1]); return 0;                     /* CreateIndexBuffer */
+        case 14: {                                         /* Reset */
+            U *pp = (U *)(uintptr_t)a[1];
+            if (pp && pp[0] && pp[1]) { self->w = pp[0]; self->h = pp[1]; }
+            dev_state_init(self->w, self->h); g_rs[7] = (pp && pp[8]) ? 1 : 0;
+            be_reset(self->w, self->h); return 0; }
+        case 20: {                                         /* CreateTexture(w,h,levels,usage,fmt,pool,out) */
+            ComTrace *o = out_obj(a[7], K_TEX, a[1], a[2], 0);
+            if (o) {
+                o->usage = a[4]; o->fmt = a[5]; o->pool = a[6];
+                U n = a[3]; if (!n) { U m = a[1] > a[2] ? a[1] : a[2]; n = 1; while (m >>= 1) n++; }
+                if (n > 12) n = 12;
+                o->nlev = (a[4] & 1) ? 1 : n;
+            }
+            return 0; }
+        case 21: { ComTrace *o = out_obj(a[8], K_TEX, a[1], a[2], 0); if (o) { o->nlev = 1; o->fmt = a[5]; } return 0; }   /* CreateVolumeTexture */
+        case 22: { ComTrace *o = out_obj(a[6], K_TEX, a[1], a[1], 0); if (o) { o->nlev = 1; o->fmt = a[3]; } return 0; }   /* CreateCubeTexture */
+        case 23: { ComTrace *o = out_obj(a[5], K_BUF, 0, 0, a[1]); if (o) { o->h = 1; o->usage = a[2]; o->fmt = a[3]; o->pool = a[4]; } return 0; } /* CreateVertexBuffer */
+        case 24: { ComTrace *o = out_obj(a[5], K_BUF, 0, 0, a[1]); if (o) { o->h = 2; o->usage = a[2]; o->fmt = a[3]; o->pool = a[4]; } return 0; } /* CreateIndexBuffer */
         case 25: { ComTrace *o = out_obj(a[6], K_SURF, a[1], a[2], 0); if (o) { o->fmt = a[3]; o->usage = 1; o->parent = self; } return 0; } /* CreateRenderTarget */
         case 26: { ComTrace *o = out_obj(a[5], K_SURF, a[1], a[2], 0); if (o) { o->fmt = a[3]; o->usage = 2; o->parent = self; } return 0; } /* CreateDepthStencilSurface */
         case 27: { ComTrace *o = out_obj(a[4], K_SURF, a[1], a[2], 0); if (o) { o->fmt = a[3]; o->pool = 3; o->parent = self; } return 0; } /* CreateImageSurface */
-        case 32: case 33: { ComTrace *o = out_obj(a[1], K_SURF, bw, bh, 0); if (o) { o->fmt = (s == 32) ? 22 : 80; o->parent = self; } return 0; } /* GetRenderTarget / GetDepthStencil */
-        case 57: if (a[2]) *(U *)(uintptr_t)a[2] = 1; return 0;                  /* CreateStateBlock token */
-        case 60: if (a[2]) *(void **)(uintptr_t)a[2] = NULL; return 0;           /* GetTexture */
-        case 75: if (a[3]) *(U *)(uintptr_t)a[3] = 1; return 0;                  /* CreateVertexShader handle */
-        case 87: if (a[2]) *(U *)(uintptr_t)a[2] = 1; return 0;                  /* CreatePixelShader handle */
-        /* ---- v3/v4: render NYATA lewat GLES2 (sebelumnya semua ini no-op). Dibungkus
-           blok CAN_EXEC supaya mode DRYRUN tetap bisa dikompilasi - DRYRUN hanya
-           perlu parsing PE/import, tidak perlu render nyata sama sekali. v4: semua
-           simbol gl* di-resolve via dlopen (lihat gles2_sym), tidak link -lGLESv2
-           langsung lagi. ---- */
-#ifdef CAN_EXEC
-        case 34: gles2_init(); g_scene_active = 1; return 0;                     /* BeginScene */
-        case 35: g_scene_active = 0; return 0;                                  /* EndScene */
-        case 36: {                                                              /* Clear */
-            U flags = a[2]; GLbitfield mask = 0;
-            if (flags & 1) mask |= GL_COLOR_BUFFER_BIT; if (flags & 2) mask |= GL_DEPTH_BUFFER_BIT; if (flags & 4) mask |= GL_STENCIL_BUFFER_BIT;
-            U color = a[4]; glClearColor(((color>>16)&0xFF)/255.0f, ((color>>8)&0xFF)/255.0f, (color&0xFF)/255.0f, ((color>>24)&0xFF)/255.0f);
-            float zf; memcpy(&zf, &a[5], 4); glClearDepthf(zf); glClearStencil((int)a[6]);
-            if (mask) glClear(mask);
+        case 28: {                                         /* CopyRects(src, srcRects, n, dst, dstPoints) */
+            ComTrace *src = (ComTrace *)(uintptr_t)a[1], *dst = (ComTrace *)(uintptr_t)a[4];
+            const I *rc = (const I *)(uintptr_t)a[2], *pt = (const I *)(uintptr_t)a[5];
+            if (!src || !dst) return 0;
+            if (!a[3] || !rc) surf_copy(src, dst, NULL, 0, 0);
+            else for (U i = 0; i < a[3]; i++) surf_copy(src, dst, rc + 4 * i, pt ? pt[2 * i] : rc[4 * i], pt ? pt[2 * i + 1] : rc[4 * i + 1]);
             return 0; }
-        case 70: { U ptype = a[1], startv = a[2], cnt = a[3];                    /* DrawPrimitive */
-            U vtxcnt = ptype == 4 ? cnt * 3 : cnt + 2;                          /* 4=TRIANGLELIST, lain diasumsikan TRIANGLESTRIP/FAN */
-            ComTrace *vb = (ComTrace *)g_stream[0]; U fvf = vb ? vb->fmt : 0x112;
-            gl_draw(fvf, startv, vtxcnt, NULL, 0); return 0; }
-        case 71: { U startidx = a[4], primcnt = a[5];                           /* DrawIndexedPrimitive */
-            ComTrace *vb = (ComTrace *)g_stream[0]; U fvf = vb ? vb->fmt : 0x112;
-            if (g_ib) { ComTrace *ib = (ComTrace *)g_ib; if (ib->mem) gl_draw(fvf, 0, 0, (const uint16_t *)ib->mem + startidx + g_ibbase, primcnt * 3); }
+        case 29: {                                         /* UpdateTexture(src, dst) */
+            ComTrace *src = (ComTrace *)(uintptr_t)a[1], *dst = (ComTrace *)(uintptr_t)a[2];
+            if (!src || !dst) return 0;
+            for (U n = 0; n < src->nlev && n < dst->nlev && n < 12; n++) {
+                if (!src->level[n] || !src->level[n]->mem) continue;
+                ComTrace *dl = tex_level(dst, n), *sl = src->level[n];
+                if (!dl->fmt) dl->fmt = sl->fmt;
+                U f = sl->fmt ? sl->fmt : 22, sz = fmt_size(f, sl->w, sl->h);
+                memcpy(obj_mem(dl, dl->w * dl->h * 4 + 64), sl->mem, sz);
+                dst->lvl_locked |= 1u << n;
+            }
+            dst->dirty = 1; return 0; }
+        case 34: case 35: return 0;                        /* BeginScene / EndScene */
+        case 36: be_clear(a[1], (const I *)(uintptr_t)a[2], a[3], a[4], a[5], a[6]); return 0;   /* Clear */
+        case 70: be_draw((int)a[1], a[3], a[2], 0, NULL, 0, 0, NULL, 0); return 0;                /* DrawPrimitive */
+        case 71: {                                         /* DrawIndexedPrimitive(type,minIdx,numVerts,startIndex,primCount) */
+            ComTrace *ib = g_ib; if (!ib || !ib->mem || ib->dead) return 0;
+            int i32 = ib->fmt == 102; U off = a[4] * (i32 ? 4 : 2); if (off >= ib->len + 64) return 0;
+            be_draw((int)a[1], a[5], 0, 1, (const uint8_t *)ib->mem + off, i32, g_ibbase, NULL, 0); return 0; }
+        case 72: be_draw((int)a[1], a[2], 0, 0, NULL, 0, 0, (const uint8_t *)(uintptr_t)a[3], a[4]); return 0;   /* DrawPrimitiveUP */
+        case 73: be_draw((int)a[1], a[4], 0, 1, (const void *)(uintptr_t)a[5], a[6] == 102, 0, (const uint8_t *)(uintptr_t)a[7], a[8]); return 0; /* DrawIndexedPrimitiveUP */
+        case 75: {                                         /* CreateVertexShader(decl, func, &handle, usage) */
+            if (g_vstn >= VS_MAX) { if (a[3]) *(U *)(uintptr_t)a[3] = 0; return 0x8007000E; }
+            layout_from_decl((const U *)(uintptr_t)a[1], &g_vstab[g_vstn], a[2] != 0);
+            g_vstn++;
+            if (a[3]) *(U *)(uintptr_t)a[3] = 0x80000000u | (U)g_vstn;
+            if (a[2]) fprintf(stderr, "[sl][d3d8] !! vertex shader PROGRAMABLE dibuat (handle %u) - belum didukung penuh, dipakai heuristik c0-c3 = matriks WVP\n", g_vstn);
             return 0; }
-#endif /* CAN_EXEC */
+        case 87: {                                         /* CreatePixelShader */
+            static int n; if (n++ < 3) fprintf(stderr, "[sl][d3d8] !! pixel shader dibuat - belum didukung (diabaikan)\n");
+            if (a[2]) *(U *)(uintptr_t)a[2] = 1; return 0; }
         }
         return 0; }
     case K_TEX: {
         U lv = a[1] < 12 ? a[1] : 0, lw = self->w >> lv, lh = self->h >> lv; if (!lw) lw = 1; if (!lh) lh = 1;
-        if (s == 14 && a[2]) { fill_desc((U *)(uintptr_t)a[2], self, lw, lh); return 0; }                /* GetLevelDesc */
+        if (s == 10) return 3;                                                                             /* GetType = D3DRTYPE_TEXTURE */
+        if (s == 13) return self->nlev ? self->nlev : 1;                                                   /* GetLevelCount */
+        if (s == 14 && a[2]) { fill_desc((U *)(uintptr_t)a[2], self, lw, lh); return 0; }                  /* GetLevelDesc */
         if (s == 15) {                                                                                     /* GetSurfaceLevel */
-            U n = a[1] < 12 ? a[1] : 0; lw = self->w >> n; lh = self->h >> n; if (!lw) lw = 1; if (!lh) lh = 1;
             if (!a[2]) return 0;
-            ComTrace *o = self->level[n];
-            if (!o) { o = out_obj(a[2], K_SURF, lw, lh, 0); o->parent = self; o->fmt = self->fmt; o->usage = self->usage; o->pool = self->pool; self->level[n] = o; }
-            else { o->refcount++; *(void **)(uintptr_t)a[2] = o; }
-            self->refcount++; return 0; }
-        if (s == 16 && a[2]) {                                                                             /* LockRect: lewat surface level-nya */
-            U n = a[1] < 12 ? a[1] : 0; lw = self->w >> n; lh = self->h >> n; if (!lw) lw = 1; if (!lh) lh = 1;
-            ComTrace *o = self->level[n];
-            if (!o) { o = tobj_new(K_SURF, lw, lh, 0); o->parent = self; o->fmt = self->fmt; o->usage = self->usage; o->pool = self->pool; self->level[n] = o; }
-            lock_fill(o, lw, lh, (U *)(uintptr_t)a[2], (const I *)(uintptr_t)a[3]); return 0; }
+            int fresh = !self->level[lv]; ComTrace *o = tex_level(self, lv);
+            if (!fresh) o->refcount++;
+            *(void **)(uintptr_t)a[2] = o; self->refcount++; return 0; }
+        if (s == 16 && a[2]) {                                                                             /* LockRect(level, &lr, rect, flags) */
+            ComTrace *o = tex_level(self, lv);
+            lock_fill(o, lw, lh, (U *)(uintptr_t)a[2], (const I *)(uintptr_t)a[3]);
+            if (!(a[4] & 0x10)) { self->dirty = 1; self->lvl_locked |= 1u << lv; }
+            return 0; }
+        if (s == 18) { self->dirty = 1; return 0; }                                                        /* AddDirtyRect */
         return 0; }
     case K_SURF:
         if (s == 7 && a[2]) {                                                                              /* GetContainer */
             ComTrace *c = self->parent ? (ComTrace *)self->parent : g_dev_obj;
             c->refcount++; *(void **)(uintptr_t)a[2] = c; return 0; }
         if (s == 8 && a[1]) { fill_desc((U *)(uintptr_t)a[1], self, self->w, self->h); return 0; }       /* GetDesc */
-        if (s == 9 && a[1]) { lock_fill(self, self->w, self->h, (U *)(uintptr_t)a[1], (const I *)(uintptr_t)a[2]); return 0; } /* LockRect */
-        if (s == 10) { self->dirty = 1; return 0; }                                                       /* UnlockRect: tandai dirty utk upload lazy ke GL */
+        if (s == 9 && a[1]) {                                                                              /* LockRect(&lr, rect, flags) */
+            lock_fill(self, self->w, self->h, (U *)(uintptr_t)a[1], (const I *)(uintptr_t)a[2]);
+            if (!(a[3] & 0x10)) tex_touch(self);
+            return 0; }
         return 0;
     case K_BUF:
+        if (s == 10) return self->h == 2 ? 7 : 6;                                                          /* GetType */
         if (s == 11 && a[3]) {                                       /* Lock(offset, size, ppData, flags) */
             uint8_t *m = obj_mem(self, self->len + 64);
             *(void **)(uintptr_t)a[3] = m + (a[1] < self->len ? a[1] : 0); return 0; }
+        if (s == 13 && a[1]) {                                       /* GetDesc */
+            U *d = (U *)(uintptr_t)a[1]; memset(d, 0, 24);
+            if (self->h == 2) { d[0] = self->fmt; d[1] = 7; d[2] = self->usage; d[3] = self->pool; d[4] = self->len; }
+            else { d[0] = 100; d[1] = 6; d[2] = self->usage; d[3] = self->pool; d[4] = self->len; d[5] = self->fmt; }
+            return 0; }
         return 0;
     }
     return 0;
@@ -1577,7 +1541,7 @@ static int g_win_w = 640, g_win_h = 480;
 static int g_scr_w = 640, g_scr_h = 480;
 static U g_fake_hwnd = 0x00020000u;
 static U g_fake_hdc  = 0x00030000u;
-/* g_win sudah dideklarasikan lebih awal (forward decl sebelum d3d_present) */
+static SDL_Window  *g_win;
 static SDL_GLContext g_glctx;
 
 static U ms_now(void) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (U)(ts.tv_sec * 1000ull + ts.tv_nsec / 1000000); }
@@ -1595,12 +1559,15 @@ static void key_event(int vk, int ch, int down) {
     if (down && ch) post(0x102, (U)ch, 1u);
 }
 
-/* Game ini tidak punya window OpenGL (tidak ada import OPENGL32), jadi
-   window dibuat TANPA flag SDL_WINDOW_OPENGL - cukup window biasa, karena
-   backend render masih trace-only (D3D8). Saat backend GLES2 sungguhan
-   ditulis nanti, baris SDL_WINDOW_OPENGL + SDL_GL_CreateContext perlu
-   diaktifkan kembali seperti di ensure_sdl_window loader Luxor. */
-static SDL_GLContext g_real_glctx;
+/* Game ini TIDAK punya import OPENGL32; backend render = Direct3D8 -> OpenGL 1.x fixed-function
+   (lewat libGL/gl4es, jalur yang sama dgn loader Luxor). Window dibuat dgn flag OPENGL + context
+   dibuat persis spt ensure_sdl_window loader Luxor (SDL_VIDEO_GL_DRIVER=gl4es / mode glX / ES). */
+extern void *glXCreateContext(void *dpy, void *vis, void *share, int direct);
+extern int   glXMakeCurrent(void *dpy, unsigned long drawable, void *ctx);
+extern void  glXSwapBuffers(void *dpy, unsigned long drawable);
+extern void *glXGetProcAddressARB(const unsigned char *name) __attribute__((weak));
+static int g_glx;   /* context dibuat gl4es sendiri lewat glX (SL_GLX=1) */
+
 static void ensure_sdl_window(void) {
     if (g_win) return;
     if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_GAMECONTROLLER | SDL_INIT_AUDIO) != 0) {
@@ -1609,33 +1576,742 @@ static void ensure_sdl_window(void) {
     SDL_DisplayMode dm;
     if (SDL_GetDesktopDisplayMode(0, &dm) == 0 && dm.w > 0 && dm.h > 0) { g_scr_w = dm.w; g_scr_h = dm.h; }
     fprintf(stderr, "[sl] video driver=%s layar=%dx%d\n", SDL_GetCurrentVideoDriver(), g_scr_w, g_scr_h);
-    /* v3: window SEKARANG dibuat DENGAN context GLES2 sungguhan - backend render
-       D3D8->GLES2 butuh ini (sebelumnya window dibuat tanpa GL sama sekali,
-       makanya layar selalu hitam meski loader tidak crash). */
-    static const struct { int es, r, g, b, a, depth; } cfg[] = {
-        {1, 8,8,8,8, 24}, {1, 8,8,8,0, 16}, {1, 5,6,5,0, 16}, {0, 8,8,8,8, 24} };
-    for (int i = 0; i < 4 && !g_real_glctx; i++) {
+    /* es=0: GL desktop (lewat gl4es). es=1: context GLES2 langsung = fallback terakhir (gl4es tidak tahu context itu). */
+    static const struct { int es, r, g, b, a, depth, stencil; } cfg[] = {
+        {0, 8,8,8,8, 24, 8}, {0, 8,8,8,0, 24, 8}, {0, 8,8,8,0, 16, 0}, {0, 5,6,5,0, 16, 0}, {1, 8,8,8,8, 24, 8} };
+    const int ncfg = (int)(sizeof cfg / sizeof cfg[0]);
+    if (getenv("SL_GLX")) {
+        fprintf(stderr, "[sl] mode glX: SDL_CreateWindow (tanpa flag OPENGL)...\n"); fflush(NULL);
+        g_win = SDL_CreateWindow("Secrets Of Six Seas", 0, 0, g_scr_w, g_scr_h, SDL_WINDOW_FULLSCREEN);
+        void *gc = glXCreateContext(NULL, NULL, NULL, 1);
+        int mk = gc ? glXMakeCurrent(NULL, 0, gc) : 0;
+        fprintf(stderr, "[sl] mode glX: window=%p ctx=%p MakeCurrent=%d\n", (void *)g_win, gc, mk); fflush(NULL);
+        if (gc) { g_glx = 1; g_glctx = (SDL_GLContext)gc; }
+    }
+    for (int i = 0; i < ncfg && !g_glctx && !g_glx; i++) {
+        int ci = getenv("SL_ES_FIRST") ? (i + ncfg - 1) % ncfg : i;
         SDL_GL_ResetAttributes();
-        if (cfg[i].es) {
+        if (cfg[ci].es) {
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_MAJOR_VERSION, 2);
             SDL_GL_SetAttribute(SDL_GL_CONTEXT_MINOR_VERSION, 0);
         }
-        SDL_GL_SetAttribute(SDL_GL_RED_SIZE, cfg[i].r); SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, cfg[i].g);
-        SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, cfg[i].b); SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, cfg[i].a);
-        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, cfg[i].depth); SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+        SDL_GL_SetAttribute(SDL_GL_RED_SIZE, cfg[ci].r); SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, cfg[ci].g);
+        SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, cfg[ci].b); SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, cfg[ci].a);
+        SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, cfg[ci].depth); SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, cfg[ci].stencil);
+        SDL_GL_SetAttribute(SDL_GL_DOUBLEBUFFER, 1);
+        fprintf(stderr, "[sl] cfg %d: SDL_CreateWindow...\n", ci); fflush(NULL);
         g_win = SDL_CreateWindow("Secrets Of Six Seas", 0, 0, g_scr_w, g_scr_h, SDL_WINDOW_OPENGL | SDL_WINDOW_FULLSCREEN);
-        if (g_win) g_real_glctx = SDL_GL_CreateContext(g_win);
-        fprintf(stderr, "[sl] GL cfg %d (es=%d rgba=%d%d%d%d depth=%d): %s\n", i, cfg[i].es,
-                cfg[i].r, cfg[i].g, cfg[i].b, cfg[i].a, cfg[i].depth, g_real_glctx ? "ok" : SDL_GetError());
-        if (!g_real_glctx && g_win) { SDL_DestroyWindow(g_win); g_win = NULL; }
+        fprintf(stderr, "[sl] cfg %d: window=%p, SDL_GL_CreateContext...\n", ci, (void *)g_win); fflush(NULL);
+        if (g_win) g_glctx = SDL_GL_CreateContext(g_win);
+        fprintf(stderr, "[sl] GL cfg %d (es=%d rgba=%d%d%d%d depth=%d stencil=%d): %s\n", ci, cfg[ci].es,
+                cfg[ci].r, cfg[ci].g, cfg[ci].b, cfg[ci].a, cfg[ci].depth, cfg[ci].stencil, g_glctx ? "ok" : SDL_GetError());
+        if (!g_glctx && g_win) { SDL_DestroyWindow(g_win); g_win = NULL; }
     }
-    if (!g_win || !g_real_glctx) { fprintf(stderr, "[sl] semua konfigurasi GL gagal\n"); fflush(NULL); _exit(96); }
-    SDL_GL_GetDrawableSize(g_win, &g_scr_w, &g_scr_h);
-    SDL_GL_SetSwapInterval(1);
-    glViewport(0, 0, g_scr_w, g_scr_h);
-    TR("window SDL + GLES2 context siap %dx%d (renderer=%s)\n", g_scr_w, g_scr_h, (const char *)glGetString(GL_RENDERER));
+    if (!g_glctx && !g_glx) { fprintf(stderr, "[sl] semua konfigurasi GL gagal\n"); fflush(NULL); _exit(96); }
+    if (!g_glx) SDL_GL_GetDrawableSize(g_win, &g_scr_w, &g_scr_h);
+    if (!g_glx) SDL_GL_SetSwapInterval(1);
+    { typedef const unsigned char *(*gs_t)(unsigned);
+      gs_t gs = getenv("SL_NOLINKGL") ? (gs_t)SDL_GL_GetProcAddress("glGetString") : (gs_t)&glGetString;
+      const char *rn = gs ? (const char *)gs(GL_RENDERER) : NULL, *ver = gs ? (const char *)gs(GL_VERSION) : NULL;
+      fprintf(stderr, "[sl] GL renderer=%s versi=%s drawable=%dx%d\n", rn ? rn : "(null)", ver ? ver : "(null)", g_scr_w, g_scr_h); }
+    if (getenv("SL_DIAG")) { fprintf(stderr, "[sl] DIAG ok, keluar\n"); fflush(NULL); _exit(0); }
+    TR("window SDL + GL context siap (layar %dx%d)\n", g_scr_w, g_scr_h);
 }
+
+/* ================================================================== */
+/* BACKEND: Direct3D8 fixed-function -> OpenGL 1.x (gl4es)              */
+/* ================================================================== */
+/* konstanta GL non-1.1: dijaga #ifndef kalau gl.h tidak memuat glext */
+#ifndef GL_CLAMP_TO_EDGE
+#define GL_CLAMP_TO_EDGE 0x812F
+#endif
+#ifndef GL_MIRRORED_REPEAT
+#define GL_MIRRORED_REPEAT 0x8370
+#endif
+#ifndef GL_TEXTURE0
+#define GL_TEXTURE0 0x84C0
+#endif
+#ifndef GL_MAX_TEXTURE_UNITS
+#define GL_MAX_TEXTURE_UNITS 0x84E2
+#endif
+#ifndef GL_GENERATE_MIPMAP
+#define GL_GENERATE_MIPMAP 0x8191
+#endif
+#ifndef GL_COMBINE
+#define GL_COMBINE 0x8570
+#define GL_COMBINE_RGB 0x8571
+#define GL_COMBINE_ALPHA 0x8572
+#define GL_RGB_SCALE 0x8573
+#define GL_ADD_SIGNED 0x8574
+#define GL_INTERPOLATE 0x8575
+#define GL_CONSTANT 0x8576
+#define GL_PRIMARY_COLOR 0x8577
+#define GL_PREVIOUS 0x8578
+#define GL_SOURCE0_RGB 0x8580
+#define GL_SOURCE0_ALPHA 0x8588
+#define GL_OPERAND0_RGB 0x8590
+#define GL_OPERAND0_ALPHA 0x8598
+#define GL_SUBTRACT 0x84E7
+#define GL_DOT3_RGB 0x86AE
+#define GL_DOT3_RGBA 0x86AF
+#endif
+#ifndef GL_NORMAL_MAP
+#define GL_NORMAL_MAP 0x8511
+#define GL_REFLECTION_MAP 0x8512
+#endif
+#ifndef GL_FUNC_ADD
+#define GL_FUNC_ADD 0x8006
+#define GL_FUNC_SUBTRACT 0x800A
+#define GL_FUNC_REVERSE_SUBTRACT 0x800B
+#define GL_MIN 0x8007
+#define GL_MAX 0x8008
+#endif
+#ifndef GL_INCR_WRAP
+#define GL_INCR_WRAP 0x8507
+#define GL_DECR_WRAP 0x8508
+#endif
+#ifndef GL_FRAMEBUFFER
+#define GL_FRAMEBUFFER 0x8D40
+#define GL_RENDERBUFFER 0x8D41
+#define GL_COLOR_ATTACHMENT0 0x8CE0
+#define GL_DEPTH_ATTACHMENT 0x8D00
+#define GL_DEPTH_COMPONENT16 0x81A5
+#define GL_FRAMEBUFFER_COMPLETE 0x8CD5
+#endif
+
+/* fungsi GL > 1.1: diambil lewat getprocaddress (aman di gl4es / mesa) */
+static void (*p_glActiveTexture)(unsigned);
+static void (*p_glClientActiveTexture)(unsigned);
+static void (*p_glBlendEquation)(unsigned);
+static void (*p_glGenFramebuffers)(int, unsigned *);
+static void (*p_glBindFramebuffer)(unsigned, unsigned);
+static void (*p_glFramebufferTexture2D)(unsigned, unsigned, unsigned, unsigned, int);
+static void (*p_glGenRenderbuffers)(int, unsigned *);
+static void (*p_glBindRenderbuffer)(unsigned, unsigned);
+static void (*p_glRenderbufferStorage)(unsigned, unsigned, int, int);
+static void (*p_glFramebufferRenderbuffer)(unsigned, unsigned, unsigned, unsigned);
+static unsigned (*p_glCheckFramebufferStatus)(unsigned);
+static void (*p_glDeleteFramebuffers)(int, const unsigned *);
+static void (*p_glDeleteRenderbuffers)(int, const unsigned *);
+static void *glfn(const char *n) {
+    void *f = NULL;
+    if (!g_glx) f = SDL_GL_GetProcAddress(n);
+    if (!f && glXGetProcAddressARB) f = glXGetProcAddressARB((const unsigned char *)n);
+    return f;
+}
+
+static int g_glready;
+static U g_bw = 640, g_bh = 480;
+static float g_sc = 1.0f; static int g_ox, g_oy;           /* letterbox: backbuffer -> layar */
+static int g_rt_on; static float g_ysign = 1.0f;           /* sedang render ke tekstur (FBO)? */
+static U g_rt_w, g_rt_h;
+static int g_units = 2;
+static unsigned g_white;
+static int g_cur_unit, g_cur_cunit, g_mm;
+static unsigned g_bound[8]; static int g_ten[8], g_ca_tc[8], g_tg_on[8];
+static int g_ca_col, g_ca_nrm;
+enum { G_VP, G_RAST, G_DEPTH, G_BLEND, G_ATEST, G_STENCIL, G_FOG, G_CW, G_LIGHT, G_PROJ, G_MV, G_N };
+static U sg[G_N][40];
+static U g_envsig[8][16], g_tmsig[8][20];
+
+static void inval_all(void) {
+    memset(sg, 0xFF, sizeof sg); memset(g_envsig, 0xFF, sizeof g_envsig); memset(g_tmsig, 0xFF, sizeof g_tmsig);
+    g_mm = 0;
+}
+static int chg(int g, const U *cur, int n) {
+    if (!memcmp(sg[g], cur, (size_t)n * 4)) return 0;
+    memcpy(sg[g], cur, (size_t)n * 4); return 1;
+}
+static void mm(unsigned m) { if ((unsigned)g_mm != m) { glMatrixMode(m); g_mm = (int)m; } }
+static void set_unit(int u) { if (g_cur_unit != u) { if (p_glActiveTexture) p_glActiveTexture(GL_TEXTURE0 + (unsigned)u); g_cur_unit = u; } }
+static void set_cunit(int u) { if (g_cur_cunit != u) { if (p_glClientActiveTexture) p_glClientActiveTexture(GL_TEXTURE0 + (unsigned)u); g_cur_cunit = u; } }
+static void bind_tex(int u, unsigned id) { set_unit(u); if (g_bound[u] != id) { glBindTexture(GL_TEXTURE_2D, id); g_bound[u] = id; } }
+static void argb_f(U c, float *f) { f[0] = ((c >> 16) & 255) / 255.0f; f[1] = ((c >> 8) & 255) / 255.0f; f[2] = (c & 255) / 255.0f; f[3] = ((c >> 24) & 255) / 255.0f; }
+
+/* koordinat backbuffer D3D (y ke bawah) -> piksel GL */
+static void map_rect(int x, int y, int w, int h, int *gx, int *gy, int *gw, int *gh) {
+    if (g_rt_on) { *gx = x; *gy = y; *gw = w; *gh = h; return; }
+    *gx = g_ox + (int)(x * g_sc + 0.5f); *gw = (int)(w * g_sc + 0.5f); *gh = (int)(h * g_sc + 0.5f);
+    *gy = g_oy + (int)(((int)g_bh - y - h) * g_sc + 0.5f);
+}
+static void calc_letterbox(void) {
+    float sx = g_scr_w / (float)(g_bw ? g_bw : 1), sy = g_scr_h / (float)(g_bh ? g_bh : 1);
+    g_sc = sx < sy ? sx : sy; if (g_sc <= 0) g_sc = 1;
+    g_ox = (int)((g_scr_w - g_bw * g_sc) / 2); g_oy = (int)((g_scr_h - g_bh * g_sc) / 2);
+}
+
+/* ---------------- konversi format piksel D3D -> RGBA8 ---------------- */
+static uint8_t e5(U v) { return (uint8_t)((v << 3) | (v >> 2)); }
+static uint8_t e6(U v) { return (uint8_t)((v << 2) | (v >> 4)); }
+static void rgb565(U c, uint8_t *o) { o[0] = e5((c >> 11) & 31); o[1] = e6((c >> 5) & 63); o[2] = e5(c & 31); }
+static void dxt_decode(U f, const uint8_t *s, U w, U h, uint8_t *d) {
+    U bw = (w + 3) / 4, bh = (h + 3) / 4; int bs = f == 0x31545844u ? 8 : 16;
+    for (U by = 0; by < bh; by++) for (U bx = 0; bx < bw; bx++) {
+        const uint8_t *b = s + (size_t)(by * bw + bx) * (size_t)bs, *cb = b;
+        uint8_t al[16]; memset(al, 255, sizeof al);
+        if (f != 0x31545844u) {
+            cb = b + 8;
+            if (f == 0x32545844u || f == 0x33545844u) for (int i = 0; i < 16; i++) al[i] = (uint8_t)(((b[i / 2] >> (4 * (i & 1))) & 15) * 17);
+            else {
+                uint8_t a0 = b[0], a1 = b[1], t[8]; t[0] = a0; t[1] = a1;
+                if (a0 > a1) for (int i = 1; i < 7; i++) t[i + 1] = (uint8_t)(((7 - i) * a0 + i * a1) / 7);
+                else { for (int i = 1; i < 5; i++) t[i + 1] = (uint8_t)(((5 - i) * a0 + i * a1) / 5); t[6] = 0; t[7] = 255; }
+                uint64_t bits = 0; for (int i = 0; i < 6; i++) bits |= (uint64_t)b[2 + i] << (8 * i);
+                for (int i = 0; i < 16; i++) al[i] = t[(bits >> (3 * i)) & 7];
+            }
+        }
+        U c0 = (U)(cb[0] | cb[1] << 8), c1 = (U)(cb[2] | cb[3] << 8); uint8_t col[4][4];
+        rgb565(c0, col[0]); rgb565(c1, col[1]); col[0][3] = col[1][3] = col[2][3] = col[3][3] = 255;
+        if (c0 > c1 || f != 0x31545844u) for (int i = 0; i < 3; i++) { col[2][i] = (uint8_t)((2 * col[0][i] + col[1][i]) / 3); col[3][i] = (uint8_t)((col[0][i] + 2 * col[1][i]) / 3); }
+        else { for (int i = 0; i < 3; i++) { col[2][i] = (uint8_t)((col[0][i] + col[1][i]) / 2); col[3][i] = 0; } col[3][3] = 0; }
+        U bits = (U)cb[4] | (U)cb[5] << 8 | (U)cb[6] << 16 | (U)cb[7] << 24;
+        for (int py = 0; py < 4; py++) for (int px = 0; px < 4; px++) {
+            U x = bx * 4 + (U)px, y = by * 4 + (U)py; if (x >= w || y >= h) continue;
+            const uint8_t *c = col[(bits >> (2 * (py * 4 + px))) & 3]; uint8_t *o = d + ((size_t)y * w + x) * 4;
+            o[0] = c[0]; o[1] = c[1]; o[2] = c[2]; o[3] = f == 0x31545844u ? c[3] : al[py * 4 + px];
+        }
+    }
+}
+static void conv_rgba(U f, const uint8_t *s, U w, U h, uint8_t *d) {
+    if (fmt_is_dxt(f)) { dxt_decode(f, s, w, h, d); return; }
+    U pitch = fmt_pitch(f, w);
+    for (U y = 0; y < h; y++) {
+        const uint8_t *r = s + (size_t)y * pitch; uint8_t *o = d + (size_t)y * w * 4;
+        for (U x = 0; x < w; x++, o += 4) {
+            U v;
+            switch (f) {
+            case 20: o[0] = r[x * 3 + 2]; o[1] = r[x * 3 + 1]; o[2] = r[x * 3]; o[3] = 255; break;
+            case 23: v = (U)(r[x * 2] | r[x * 2 + 1] << 8); rgb565(v, o); o[3] = 255; break;
+            case 24: case 25: v = (U)(r[x * 2] | r[x * 2 + 1] << 8);
+                o[0] = e5((v >> 10) & 31); o[1] = e5((v >> 5) & 31); o[2] = e5(v & 31); o[3] = (f == 25 && !(v & 0x8000)) ? 0 : 255; break;
+            case 26: case 30: v = (U)(r[x * 2] | r[x * 2 + 1] << 8);
+                o[0] = (uint8_t)(((v >> 8) & 15) * 17); o[1] = (uint8_t)(((v >> 4) & 15) * 17); o[2] = (uint8_t)((v & 15) * 17); o[3] = f == 26 ? (uint8_t)(((v >> 12) & 15) * 17) : 255; break;
+            case 28: o[0] = o[1] = o[2] = 0; o[3] = r[x]; break;
+            case 50: o[0] = o[1] = o[2] = r[x]; o[3] = 255; break;
+            case 51: o[0] = o[1] = o[2] = r[x * 2]; o[3] = r[x * 2 + 1]; break;
+            case 52: o[0] = o[1] = o[2] = (uint8_t)((r[x] & 15) * 17); o[3] = (uint8_t)((r[x] >> 4) * 17); break;
+            case 27: case 29: case 41: o[0] = o[1] = o[2] = 128; o[3] = 255; break;   /* R3G3B2 / A8R3G3B2 / P8: tidak didukung */
+            default: o[0] = r[x * 4 + 2]; o[1] = r[x * 4 + 1]; o[2] = r[x * 4]; o[3] = f == 21 ? r[x * 4 + 3] : 255; break;   /* A8R8G8B8 / X8R8G8B8 */
+            }
+        }
+    }
+}
+
+/* ---------------- tekstur ---------------- */
+static void tex_upload(ComTrace *t) {           /* tekstur sudah ter-bind di unit aktif */
+    U w = t->w ? t->w : 1, h = t->h ? t->h : 1, f = t->fmt ? t->fmt : 21, nl = t->nlev ? t->nlev : 1;
+    t->dirty = 0;
+    if (t->usage & 1) {                            /* render target: cukup alokasi storage sekali */
+        if (!t->rt_alloc) { glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (int)w, (int)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL); t->rt_alloc = 1; }
+        return;
+    }
+    int low = 0; for (U n = 1; n < nl; n++) if (t->lvl_locked & (1u << n)) low = 1;
+    int autogen = nl > 1 && !low;                  /* game cuma mengisi level 0 -> mipmap dibuat GL */
+    glTexParameteri(GL_TEXTURE_2D, GL_GENERATE_MIPMAP, autogen ? 1 : 0);
+    U last = autogen ? 1 : nl;
+    for (U n = 0; n < last; n++) {
+        U lw = w >> n, lh = h >> n; if (!lw) lw = 1; if (!lh) lh = 1;
+        ComTrace *lv = t->level[n];
+        uint8_t *rgba = calloc((size_t)lw * lh, 4);
+        if (!rgba) return;
+        if (lv && lv->mem) conv_rgba(f, (const uint8_t *)lv->mem, lw, lh, rgba);
+        glTexImage2D(GL_TEXTURE_2D, (int)n, GL_RGBA, (int)lw, (int)lh, 0, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
+        free(rgba);
+    }
+}
+static unsigned addr_gl(U a) { return a == 3 || a == 4 ? GL_CLAMP_TO_EDGE : (a == 2 || a == 5) ? GL_MIRRORED_REPEAT : GL_REPEAT; }
+static void tex_sampler(ComTrace *t, int st) {
+    U au = g_tss[st][13], av = g_tss[st][14], mag = g_tss[st][16], mn = g_tss[st][17], mp = g_tss[st][18];
+    if (t->nlev <= 1) mp = 0;
+    U sig = (au & 15) | (av & 15) << 4 | (mag & 15) << 8 | (mn & 15) << 12 | (mp & 15) << 16 | 0x80000000u;
+    if (t->samp_sig == sig) return;
+    t->samp_sig = sig;
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (int)addr_gl(au));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (int)addr_gl(av));
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, (mag == 2 || mag == 3) ? GL_LINEAR : GL_NEAREST);
+    int lin = (mn == 2 || mn == 3);
+    unsigned mf = mp == 0 ? (lin ? GL_LINEAR : GL_NEAREST)
+                : mp == 1 ? (lin ? GL_LINEAR_MIPMAP_NEAREST : GL_NEAREST_MIPMAP_NEAREST)
+                          : (lin ? GL_LINEAR_MIPMAP_LINEAR : GL_NEAREST_MIPMAP_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, (int)mf);
+}
+static void tex_ensure(ComTrace *t, int u) {      /* buat id GL + upload kalau kotor; ter-bind di unit u */
+    if (!t->glid) { glGenTextures(1, &t->glid); t->dirty = 1; t->samp_sig = 0; t->rt_alloc = 0; }
+    bind_tex(u, t->glid);
+    if (t->dirty) tex_upload(t);
+}
+static void be_free_tex(ComTrace *t) {
+    if (t->glid) {
+        for (int i = 0; i < 8; i++) if (g_bound[i] == t->glid) g_bound[i] = 0xFFFFFFFFu;
+        glDeleteTextures(1, &t->glid); t->glid = 0;
+    }
+    if (t->fbo && p_glDeleteFramebuffers) { p_glDeleteFramebuffers(1, &t->fbo); t->fbo = 0; }
+    if (t->zrb && p_glDeleteRenderbuffers) { p_glDeleteRenderbuffers(1, &t->zrb); t->zrb = 0; }
+}
+
+/* ---------------- render target (SetRenderTarget -> FBO) ---------------- */
+static void be_set_rt(ComTrace *s) {
+    if (!g_glready) return;
+    if (!s || s == g_bb || !p_glBindFramebuffer || !p_glGenFramebuffers) {
+        if (g_rt_on && p_glBindFramebuffer) p_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        g_rt_on = 0; g_ysign = 1.0f; memset(g_vp, 0, sizeof g_vp); g_vp[2] = g_bw; g_vp[3] = g_bh; g_vp[5] = 0x3f800000u;
+        inval_all(); return;
+    }
+    ComTrace *tx = (s->parent && ((ComTrace *)s->parent)->kind == K_TEX) ? (ComTrace *)s->parent : s;
+    U w = tx->w ? tx->w : 1, h = tx->h ? tx->h : 1;
+    if (!tx->glid) { glGenTextures(1, &tx->glid); tx->samp_sig = 0; tx->rt_alloc = 0; }
+    bind_tex(0, tx->glid);
+    if (!tx->rt_alloc) { glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, (int)w, (int)h, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL); tx->rt_alloc = 1; tx->dirty = 0; }
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (int)GL_CLAMP_TO_EDGE); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (int)GL_CLAMP_TO_EDGE);
+    tx->samp_sig = 0;
+    if (!tx->fbo) {
+        p_glGenFramebuffers(1, &tx->fbo); p_glBindFramebuffer(GL_FRAMEBUFFER, tx->fbo);
+        p_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tx->glid, 0);
+        if (p_glGenRenderbuffers && p_glRenderbufferStorage && p_glFramebufferRenderbuffer) {
+            p_glGenRenderbuffers(1, &tx->zrb); p_glBindRenderbuffer(GL_RENDERBUFFER, tx->zrb);
+            p_glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT16, (int)w, (int)h);
+            p_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, tx->zrb);
+        }
+        unsigned st = p_glCheckFramebufferStatus ? p_glCheckFramebufferStatus(GL_FRAMEBUFFER) : 0;
+        fprintf(stderr, "[sl][d3d8-gl] FBO render target %ux%u status=0x%x\n", w, h, st);
+    } else p_glBindFramebuffer(GL_FRAMEBUFFER, tx->fbo);
+    g_rt_on = 1; g_ysign = -1.0f; g_rt_w = w; g_rt_h = h;
+    memset(g_vp, 0, sizeof g_vp); g_vp[2] = w; g_vp[3] = h; g_vp[5] = 0x3f800000u;
+    inval_all();
+}
+
+/* ---------------- state -> GL (dengan cache per grup) ---------------- */
+static U fnv(const U *p, int n, U h) { for (int i = 0; i < n; i++) { h ^= p[i]; h *= 16777619u; } return h; }
+static unsigned cmp_gl(U v) { return 0x200u + (v >= 1 && v <= 8 ? v - 1 : 7); }
+static unsigned blend_gl(U v) { return v == 1 ? 0 : v == 2 ? 1 : (v >= 3 && v <= 11) ? 0x300u + (v - 3) : 1; }
+static unsigned sop_gl(U v) {
+    switch (v) { case 2: return 0; case 3: return GL_REPLACE; case 4: return GL_INCR; case 5: return GL_DECR; case 6: return GL_INVERT;
+                 case 7: return GL_INCR_WRAP; case 8: return GL_DECR_WRAP; default: return GL_KEEP; }
+}
+static void apply_viewport(void) {
+    U cur[8] = { g_vp[0], g_vp[1], g_vp[2], g_vp[3], g_vp[4], g_vp[5], (U)g_rt_on, g_rt_w };
+    if (!chg(G_VP, cur, 8)) return;
+    int x, y, w, h; map_rect((I)g_vp[0], (I)g_vp[1], (I)g_vp[2], (I)g_vp[3], &x, &y, &w, &h);
+    glViewport(x, y, w, h); glDepthRange(f_of(g_vp[4]), f_of(g_vp[5]));
+}
+static void apply_raster(void) {
+    U cur[8] = { g_rs[22], g_rs[8], g_rs[9], (U)g_rt_on, g_rs[168] };
+    if (chg(G_RAST, cur, 5)) {
+        if (g_rs[22] == 1) glDisable(GL_CULL_FACE);
+        else { glEnable(GL_CULL_FACE); glCullFace(g_rs[22] == 2 ? GL_FRONT : GL_BACK); }
+        glFrontFace(g_rt_on ? GL_CCW : GL_CW);       /* front D3D = searah jarum jam; FBO dicerminkan -> berbalik */
+        glPolygonMode(GL_FRONT_AND_BACK, 0x1AFFu + (g_rs[8] >= 1 && g_rs[8] <= 3 ? g_rs[8] : 3));
+        glShadeModel(g_rs[9] == 1 ? GL_FLAT : GL_SMOOTH);
+        U m = g_rs[168]; glColorMask((m & 1) != 0, (m & 2) != 0, (m & 4) != 0, (m & 8) != 0);
+    }
+    U d[6] = { g_rs[7], g_rs[23], g_rs[14], g_rs[47] };
+    if (chg(G_DEPTH, d, 4)) {
+        if (g_rs[7]) { glEnable(GL_DEPTH_TEST); glDepthFunc(cmp_gl(g_rs[23])); } else glDisable(GL_DEPTH_TEST);
+        glDepthMask(g_rs[7] && g_rs[14] ? 1 : 0);
+        if (g_rs[47]) { glEnable(GL_POLYGON_OFFSET_FILL); glPolygonOffset(0.0f, -(float)g_rs[47]); } else glDisable(GL_POLYGON_OFFSET_FILL);
+    }
+}
+static void apply_blend_alpha_stencil(void) {
+    U b[4] = { g_rs[27], g_rs[19], g_rs[20], g_rs[171] };
+    if (chg(G_BLEND, b, 4)) {
+        if (!g_rs[27]) glDisable(GL_BLEND);
+        else {
+            glEnable(GL_BLEND);
+            unsigned s = blend_gl(g_rs[19]), d = blend_gl(g_rs[20]);
+            if (g_rs[19] == 12) { s = GL_SRC_ALPHA; d = GL_ONE_MINUS_SRC_ALPHA; }
+            else if (g_rs[19] == 13) { s = GL_ONE_MINUS_SRC_ALPHA; d = GL_SRC_ALPHA; }
+            glBlendFunc(s, d);
+            if (p_glBlendEquation) { U op = g_rs[171]; p_glBlendEquation(op == 2 ? GL_FUNC_SUBTRACT : op == 3 ? GL_FUNC_REVERSE_SUBTRACT : op == 4 ? GL_MIN : op == 5 ? GL_MAX : GL_FUNC_ADD); }
+        }
+    }
+    U a[4] = { g_rs[15], g_rs[25], g_rs[24] & 255 };
+    if (chg(G_ATEST, a, 3)) {
+        if (g_rs[15]) { glEnable(GL_ALPHA_TEST); glAlphaFunc(cmp_gl(g_rs[25]), (g_rs[24] & 255) / 255.0f); } else glDisable(GL_ALPHA_TEST);
+    }
+    U s[8] = { g_rs[52], g_rs[53], g_rs[54], g_rs[55], g_rs[56], g_rs[57], g_rs[58], g_rs[59] };
+    if (chg(G_STENCIL, s, 8)) {
+        if (!g_rs[52]) glDisable(GL_STENCIL_TEST);
+        else {
+            glEnable(GL_STENCIL_TEST);
+            glStencilFunc(cmp_gl(g_rs[56]), (int)g_rs[57], g_rs[58]);
+            glStencilOp(sop_gl(g_rs[53]), sop_gl(g_rs[54]), sop_gl(g_rs[55]));
+            glStencilMask(g_rs[59]);
+        }
+    }
+}
+static void apply_fog(int rhw) {
+    U mode = g_rs[35] ? g_rs[35] : g_rs[140]; int en = g_rs[28] && !rhw && mode;
+    U cur[8] = { (U)en, mode, g_rs[34], g_rs[36], g_rs[37], g_rs[38] };
+    if (!chg(G_FOG, cur, 6)) return;
+    if (!en) { glDisable(GL_FOG); return; }
+    float c[4]; argb_f(g_rs[34], c);
+    glEnable(GL_FOG); glFogi(GL_FOG_MODE, mode == 1 ? GL_EXP : mode == 2 ? GL_EXP2 : GL_LINEAR);
+    glFogf(GL_FOG_START, f_of(g_rs[36])); glFogf(GL_FOG_END, f_of(g_rs[37])); glFogf(GL_FOG_DENSITY, f_of(g_rs[38]));
+    glFogfv(GL_FOG_COLOR, c);
+}
+static void apply_lighting(const VLayout *L, int rhw) {
+    int lit = g_rs[137] && !rhw && !L->prog, has_col = L->dif.type == 4;
+    U h = 2166136261u, hd[8] = { (U)lit, (U)has_col, g_rs[139], g_rs[141], g_rs[142], g_rs[29], g_rs[145] | g_rs[146] << 8 | g_rs[147] << 16 | g_rs[148] << 24 };
+    h = fnv(hd, 7, h);
+    if (lit) {
+        h = fnv(g_xf[0], 16, h); h = fnv(g_mat, 17, h);
+        for (int i = 0; i < 16; i++) if (g_lighten[i]) { h = fnv(&g_lighten[i], 1, h); h = fnv(g_light[i], 26, h); h = fnv((const U *)&i, 1, h); }
+    }
+    U cur[2] = { h, 0 };
+    if (!chg(G_LIGHT, cur, 1)) return;
+    if (!lit) { glDisable(GL_LIGHTING); glDisable(GL_COLOR_MATERIAL); return; }
+    glEnable(GL_LIGHTING);
+    float amb[4]; argb_f(g_rs[139], amb); amb[3] = 1;
+    glLightModelfv(GL_LIGHT_MODEL_AMBIENT, amb); glLightModeli(GL_LIGHT_MODEL_LOCAL_VIEWER, g_rs[142] ? 1 : 0);
+    mm(GL_MODELVIEW); glLoadMatrixf((const float *)g_xf[0]);       /* lampu D3D di world space -> transform dgn VIEW */
+    int gi = 0;
+    for (int i = 0; i < 16 && gi < 8; i++) {
+        if (!g_lighten[i]) continue;
+        const float *l = (const float *)g_light[i]; unsigned id = GL_LIGHT0 + (unsigned)gi++; U type = g_light[i][0];
+        float pos[4] = { l[13], l[14], l[15], 1 }, dir[3] = { l[16], l[17], l[18] };
+        if (type == 3) { pos[0] = -dir[0]; pos[1] = -dir[1]; pos[2] = -dir[2]; pos[3] = 0; }
+        glEnable(id);
+        glLightfv(id, GL_DIFFUSE, l + 1); glLightfv(id, GL_SPECULAR, l + 5); glLightfv(id, GL_AMBIENT, l + 9);
+        glLightfv(id, GL_POSITION, pos);
+        if (type == 2) {
+            float cut = l[25] * 90.0f / 3.14159265f; if (cut > 90) cut = 90;     /* Phi (sudut penuh) / 2, derajat */
+            glLightfv(id, GL_SPOT_DIRECTION, dir); glLightf(id, GL_SPOT_CUTOFF, cut);
+            glLightf(id, GL_SPOT_EXPONENT, l[20] > 128 ? 128 : l[20]);
+        } else glLightf(id, GL_SPOT_CUTOFF, 180.0f);
+        if (type == 3) { glLightf(id, GL_CONSTANT_ATTENUATION, 1); glLightf(id, GL_LINEAR_ATTENUATION, 0); glLightf(id, GL_QUADRATIC_ATTENUATION, 0); }
+        else { glLightf(id, GL_CONSTANT_ATTENUATION, l[21]); glLightf(id, GL_LINEAR_ATTENUATION, l[22]); glLightf(id, GL_QUADRATIC_ATTENUATION, l[23]); }
+    }
+    for (; gi < 8; gi++) glDisable(GL_LIGHT0 + (unsigned)gi);
+    int cv = g_rs[141] != 0, d1 = cv && g_rs[145] == 1, a1 = cv && g_rs[147] == 1, e1 = cv && g_rs[148] == 1, track = 0;
+    if (has_col && (d1 || a1 || e1)) track = (d1 && a1) ? GL_AMBIENT_AND_DIFFUSE : d1 ? GL_DIFFUSE : a1 ? GL_AMBIENT : GL_EMISSION;
+    float dif[4], ambm[4], spc[4], emi[4]; memcpy(dif, &g_mat[0], 16); memcpy(ambm, &g_mat[4], 16); memcpy(spc, &g_mat[8], 16); memcpy(emi, &g_mat[12], 16);
+    if (d1 && !has_col) dif[0] = dif[1] = dif[2] = dif[3] = 1;       /* vertex tanpa warna = putih */
+    if (a1 && !has_col) ambm[0] = ambm[1] = ambm[2] = ambm[3] = 1;
+    if (!g_rs[29]) spc[0] = spc[1] = spc[2] = 0;
+    glMaterialfv(GL_FRONT_AND_BACK, GL_DIFFUSE, dif); glMaterialfv(GL_FRONT_AND_BACK, GL_AMBIENT, ambm);
+    glMaterialfv(GL_FRONT_AND_BACK, GL_SPECULAR, spc); glMaterialfv(GL_FRONT_AND_BACK, GL_EMISSION, emi);
+    { float pw = f_of(g_mat[16]); glMaterialf(GL_FRONT_AND_BACK, GL_SHININESS, pw < 0 ? 0 : pw > 128 ? 128 : pw); }
+    if (track) { glColorMaterial(GL_FRONT_AND_BACK, (unsigned)track); glEnable(GL_COLOR_MATERIAL); } else glDisable(GL_COLOR_MATERIAL);
+    memset(sg[G_MV], 0xFF, sizeof sg[G_MV]);                          /* modelview tadi dipakai utk lampu */
+}
+static void apply_matrices(const VLayout *L, int rhw) {
+    int prog = L->prog;
+    U pc[40]; int n = 0;
+    pc[n++] = (U)rhw; pc[n++] = (U)prog; pc[n++] = (U)g_rt_on;
+    if (prog) memcpy(pc + n, g_vsconst, 64); else memcpy(pc + n, g_xf[1], 64);
+    n += 16;
+    if (chg(G_PROJ, pc, n)) {
+        float m[16];
+        if (rhw) { memset(m, 0, 64); m[0] = m[5] = m[10] = m[15] = 1; }
+        else if (prog) { const float *c = (const float *)g_vsconst; for (int r = 0; r < 4; r++) for (int cc = 0; cc < 4; cc++) m[cc * 4 + r] = c[r * 4 + cc]; }
+        else memcpy(m, g_xf[1], 64);
+        if (!rhw) {
+            for (int r = 0; r < 4; r++) {
+                m[r * 4 + 2] = 2 * m[r * 4 + 2] - m[r * 4 + 3];   /* z clip D3D 0..w -> GL -w..w */
+            }
+            if (g_ysign < 0) for (int r = 0; r < 4; r++) m[r * 4 + 1] = -m[r * 4 + 1];
+        }
+        mm(GL_PROJECTION); glLoadMatrixf(m);
+    }
+    U mv[40]; n = 0; mv[n++] = (U)rhw; mv[n++] = (U)prog; memcpy(mv + n, g_xf[0], 64); n += 16; memcpy(mv + n, g_xf[10], 64); n += 16;
+    if (chg(G_MV, mv, n)) {
+        mm(GL_MODELVIEW);
+        if (rhw || prog) glLoadIdentity(); else { glLoadMatrixf((const float *)g_xf[0]); glMultMatrixf((const float *)g_xf[10]); }
+    }
+}
+
+/* ---------------- texture stage -> GL_COMBINE ---------------- */
+typedef struct { unsigned src, opd; } CArg;
+static CArg d3dcarg(U a, int alpha) {
+    CArg c; unsigned s;
+    switch (a & 7) { case 0: case 4: s = GL_PRIMARY_COLOR; break; case 2: s = GL_TEXTURE; break; case 3: s = GL_CONSTANT; break; default: s = GL_PREVIOUS; }
+    int comp = (a & 0x10) != 0, arep = (a & 0x20) != 0;
+    c.src = s;
+    c.opd = (alpha || arep) ? (comp ? GL_ONE_MINUS_SRC_ALPHA : GL_SRC_ALPHA) : (comp ? GL_ONE_MINUS_SRC_COLOR : GL_SRC_COLOR);
+    return c;
+}
+static void set_combine(int alpha, U op, U a0, U a1, U a2) {
+    unsigned fn = GL_MODULATE; int scale = 1, nargs = 2; CArg c[3];
+    c[0] = d3dcarg(a1, alpha); c[1] = d3dcarg(a2, alpha); c[2] = d3dcarg(a0, alpha);   /* slot GL: 0=ARG1 1=ARG2 2=faktor */
+    switch (op) {
+    case 2: fn = GL_REPLACE; nargs = 1; break;
+    case 3: fn = GL_REPLACE; nargs = 1; c[0] = c[1]; break;
+    case 4: break; case 5: scale = 2; break; case 6: scale = 4; break;
+    case 7: case 11: fn = GL_ADD; break;
+    case 8: fn = GL_ADD_SIGNED; break; case 9: fn = GL_ADD_SIGNED; scale = 2; break;
+    case 10: fn = GL_SUBTRACT; break;
+    case 12: case 13: case 14: case 15: case 16:
+        fn = GL_INTERPOLATE; nargs = 3;
+        c[2].src = op == 12 ? GL_PRIMARY_COLOR : (op == 13 || op == 15) ? GL_TEXTURE : op == 14 ? GL_CONSTANT : GL_PREVIOUS; c[2].opd = GL_SRC_ALPHA; break;
+    case 26: fn = GL_INTERPOLATE; nargs = 3; break;
+    case 24: fn = alpha ? GL_REPLACE : GL_DOT3_RGBA; if (alpha) nargs = 1; break;
+    case 22: case 23: fn = GL_REPLACE; nargs = 1; c[0] = c[1]; break;
+    default: break;                                    /* 17-21, 25: aproksimasi MODULATE */
+    }
+    unsigned pn = alpha ? GL_COMBINE_ALPHA : GL_COMBINE_RGB;
+    glTexEnvi(GL_TEXTURE_ENV, pn, (int)fn);
+    for (int i = 0; i < nargs; i++) {
+        glTexEnvi(GL_TEXTURE_ENV, (alpha ? GL_SOURCE0_ALPHA : GL_SOURCE0_RGB) + (unsigned)i, (int)c[i].src);
+        glTexEnvi(GL_TEXTURE_ENV, (alpha ? GL_OPERAND0_ALPHA : GL_OPERAND0_RGB) + (unsigned)i, (int)c[i].opd);
+    }
+    if (alpha) glTexEnvi(GL_TEXTURE_ENV, GL_ALPHA_SCALE, scale); else glTexEnvi(GL_TEXTURE_ENV, GL_RGB_SCALE, scale);
+}
+static void stage_env(int u) {
+    const U *t = g_tss[u];
+    U sg2[16] = { t[1], t[2], t[3], t[4], t[5], t[6], t[26], t[27], g_rs[60] };
+    if (!memcmp(g_envsig[u], sg2, 9 * 4)) return;
+    memcpy(g_envsig[u], sg2, 9 * 4);
+    glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, (int)GL_COMBINE);
+    float tf[4]; argb_f(g_rs[60], tf); glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, tf);
+    set_combine(0, t[1], t[26], t[2], t[3]);
+    if (t[4] == 1) {                                   /* ALPHAOP disable: alpha = sebelumnya */
+        glTexEnvi(GL_TEXTURE_ENV, GL_COMBINE_ALPHA, (int)GL_REPLACE);
+        glTexEnvi(GL_TEXTURE_ENV, GL_SOURCE0_ALPHA, (int)GL_PREVIOUS); glTexEnvi(GL_TEXTURE_ENV, GL_OPERAND0_ALPHA, (int)GL_SRC_ALPHA);
+        glTexEnvi(GL_TEXTURE_ENV, GL_ALPHA_SCALE, 1);
+    } else set_combine(1, t[4], t[27], t[5], t[6]);
+}
+static void stage_texmat(int u, int gen, U cnt, U flags) {
+    U sig[20]; sig[0] = cnt | flags << 8 | (U)gen << 20;
+    if (cnt) memcpy(sig + 1, g_xf[2 + u], 64); else memset(sig + 1, 0, 64);
+    if (memcmp(g_tmsig[u], sig, 17 * 4)) {
+        memcpy(g_tmsig[u], sig, 17 * 4);
+        mm(GL_TEXTURE);
+        if (!cnt) glLoadIdentity();
+        else {
+            float m[16]; memcpy(m, g_xf[2 + u], 64);
+            if (cnt == 2 && !gen) { for (int c = 0; c < 4; c++) { m[12 + c] = m[8 + c]; m[8 + c] = c == 2 ? 1.0f : 0.0f; } }
+            if (cnt == 3 && (flags & 0x100)) for (int r = 0; r < 4; r++) m[r * 4 + 3] = m[r * 4 + 2];     /* proyeksi: q = z */
+            else if (!(flags & 0x100)) { m[3] = m[7] = m[11] = 0; m[15] = 1; }                          /* q tetap 1 */
+            glLoadMatrixf(m);
+        }
+    }
+    if (g_tg_on[u] != gen) {
+        if (gen) {
+            unsigned md = gen == 1 ? GL_NORMAL_MAP : gen == 3 ? GL_REFLECTION_MAP : GL_EYE_LINEAR;
+            static const float pl[3][4] = { {1,0,0,0}, {0,1,0,0}, {0,0,1,0} };
+            static const unsigned co[3] = { GL_S, GL_T, GL_R };
+            mm(GL_MODELVIEW); glPushMatrix(); glLoadIdentity();
+            for (int i = 0; i < 3; i++) { glTexGeni(co[i], GL_TEXTURE_GEN_MODE, (int)md); if (md == GL_EYE_LINEAR) glTexGenfv(co[i], GL_EYE_PLANE, pl[i]); }
+            glPopMatrix();
+            glEnable(GL_TEXTURE_GEN_S); glEnable(GL_TEXTURE_GEN_T); glEnable(GL_TEXTURE_GEN_R);
+        } else { glDisable(GL_TEXTURE_GEN_S); glDisable(GL_TEXTURE_GEN_T); glDisable(GL_TEXTURE_GEN_R); }
+        g_tg_on[u] = gen;
+    }
+}
+static int stage_uses_tex(int i) {
+    const U *t = g_tss[i]; U op = t[1], aop = t[4];
+    if (op == 13 || op == 15 || (op >= 18 && op <= 21) || aop == 13 || aop == 15) return 1;
+    if (((t[2] & 7) == 2 && op != 3) || ((t[3] & 7) == 2 && op != 2)) return 1;
+    if (aop != 1 && (((t[5] & 7) == 2 && aop != 3) || ((t[6] & 7) == 2 && aop != 2))) return 1;
+    return 0;
+}
+
+/* ---------------- buffer sementara hasil konversi vertex ---------------- */
+static float *tb_pos, *tb_nrm, *tb_tc[8]; static uint8_t *tb_col; static uint16_t *tb_idx; static U tb_cap, tb_icap;
+static int tb_reserve(U n) {
+    if (n <= tb_cap) return 1;
+    U c = n + 512;
+    float *p = realloc(tb_pos, (size_t)c * 16); if (!p) return 0; tb_pos = p;
+    p = realloc(tb_nrm, (size_t)c * 12); if (!p) return 0; tb_nrm = p;
+    uint8_t *q = realloc(tb_col, (size_t)c * 4); if (!q) return 0; tb_col = q;
+    for (int i = 0; i < 8; i++) { p = realloc(tb_tc[i], (size_t)c * 16); if (!p) return 0; tb_tc[i] = p; }
+    tb_cap = c; return 1;
+}
+static void attr_read(int t, const uint8_t *p, float *o) {
+    switch (t) {
+    case 0: case 1: case 2: case 3: memcpy(o, p, 4u * (unsigned)(t + 1)); break;
+    case 5: for (int i = 0; i < 4; i++) o[i] = p[i]; break;
+    case 6: case 7: { int16_t s[4]; memcpy(s, p, t == 6 ? 4 : 8); for (int i = 0; i < (t == 6 ? 2 : 4); i++) o[i] = s[i]; break; }
+    default: break;
+    }
+}
+static const unsigned prim_gl[7] = { 0, GL_POINTS, GL_LINES, GL_LINE_STRIP, GL_TRIANGLES, GL_TRIANGLE_STRIP, GL_TRIANGLE_FAN };
+
+static void be_draw(int prim, U primCount, U startVertex, int indexed, const void *idx, int idx32, U idxBase, const uint8_t *up, U upStride) {
+    if (!g_glready || !primCount || prim < 1 || prim > 6) return;
+    const VLayout *L = vs_layout(); if (!L || L->pos.type < 0) return;
+    const uint8_t *sb[16]; U ss[16], lim[16];
+    for (int i = 0; i < 16; i++) { sb[i] = NULL; ss[i] = 0; lim[i] = 0xFFFFFFFFu; }
+    if (up) { sb[0] = up; ss[0] = upStride ? upStride : L->fvf_stride; }
+    else for (int i = 0; i < 16; i++) { ComTrace *b = g_stream[i]; if (b && b->mem && !b->dead) { sb[i] = (const uint8_t *)b->mem; ss[i] = g_stride[i] ? g_stride[i] : L->fvf_stride; lim[i] = b->len + 64; } }
+    if (!sb[L->pos.stream] || !ss[L->pos.stream]) return;
+    U ni = prim == 1 ? primCount : prim == 2 ? primCount * 2 : prim == 3 ? primCount + 1 : prim == 4 ? primCount * 3 : primCount + 2;
+    U vmin, nv;
+    if (indexed) {
+        if (!idx) return;
+        U lo = 0xFFFFFFFFu, hi = 0;
+        for (U i = 0; i < ni; i++) {
+            U v; if (idx32) memcpy(&v, (const uint8_t *)idx + i * 4, 4); else { uint16_t w; memcpy(&w, (const uint8_t *)idx + i * 2, 2); v = w; }
+            v += idxBase; if (v < lo) lo = v; if (v > hi) hi = v;
+        }
+        if (hi - lo >= 65536u) { static int n; if (n++ < 5) fprintf(stderr, "[sl][d3d8-gl] DrawIndexed: rentang vertex %u terlalu besar, dilewati\n", hi - lo); return; }
+        if (ni > tb_icap) { uint16_t *p = realloc(tb_idx, (size_t)(ni + 1024) * 2); if (!p) return; tb_idx = p; tb_icap = ni + 1024; }
+        for (U i = 0; i < ni; i++) {
+            U v; if (idx32) memcpy(&v, (const uint8_t *)idx + i * 4, 4); else { uint16_t w; memcpy(&w, (const uint8_t *)idx + i * 2, 2); v = w; }
+            tb_idx[i] = (uint16_t)(v + idxBase - lo);
+        }
+        vmin = lo; nv = hi - lo + 1;
+    } else { vmin = startVertex; nv = ni; }
+    for (int i = 0; i < 16; i++) if (sb[i] && lim[i] != 0xFFFFFFFFu && (uint64_t)(vmin + nv) * ss[i] > (uint64_t)lim[i] + ss[i]) {
+        static int n; if (n++ < 5) fprintf(stderr, "[sl][d3d8-gl] Draw: vertex di luar buffer (stream %d), dilewati\n", i); return; }
+    if (!tb_reserve(nv)) return;
+    int rhw = L->rhw && !L->prog;
+
+    /* stage tekstur aktif */
+    int ns = 0, srcset[8], dim[8], gen[8]; ComTrace *stx[8]; U cnt[8], tflg[8];
+    for (int i = 0; i < g_units; i++) {
+        if (g_tss[i][1] == 1) break;
+        ComTrace *t = g_tex[i]; if (t && (t->kind != K_TEX || t->dead)) t = NULL;
+        if (!t && stage_uses_tex(i)) break;
+        U tci = g_tss[i][11]; stx[i] = t; gen[i] = (int)((tci >> 16) & 3); srcset[i] = (int)(tci & 0xFFFF); if (srcset[i] > 7) srcset[i] = 0;
+        U tf = g_tss[i][24]; cnt[i] = tf & 0xFF; tflg[i] = tf & 0xFF00; if (cnt[i] > 4) cnt[i] = 4;
+        dim[i] = cnt[i] == 3 ? 3 : cnt[i] == 4 ? 4 : 2; ns++;
+    }
+    /* konversi vertex */
+    float vx, vy, vw, vh;
+    vx = (float)g_vp[0]; vy = (float)g_vp[1]; vw = g_vp[2] ? (float)g_vp[2] : 1.0f; vh = g_vp[3] ? (float)g_vp[3] : 1.0f;
+    int has_col = L->dif.type == 4, has_nrm = L->nrm.type == 2;
+    for (U i = 0; i < nv; i++) {
+        U vi = vmin + i; float p[4] = { 0, 0, 0, 1 };
+        const VAttr *a = &L->pos; attr_read(a->type, sb[a->stream] + (size_t)vi * ss[a->stream] + (U)a->off, p);
+        float *o = tb_pos + i * 4;
+        if (rhw) {
+            float w = p[3] != 0 ? 1.0f / p[3] : 1.0f;
+            float nx = ((p[0] + 0.5f) - vx) / vw * 2 - 1, ny = (1 - ((p[1] + 0.5f) - vy) / vh * 2) * g_ysign, nz = p[2] * 2 - 1;
+            o[0] = nx * w; o[1] = ny * w; o[2] = nz * w; o[3] = w;
+        } else { o[0] = p[0]; o[1] = p[1]; o[2] = p[2]; o[3] = (a->type == 3 && !L->prog) ? p[3] : 1.0f; }
+        if (has_col && sb[L->dif.stream]) { U c; memcpy(&c, sb[L->dif.stream] + (size_t)vi * ss[L->dif.stream] + (U)L->dif.off, 4);
+            uint8_t *q = tb_col + i * 4; q[0] = (uint8_t)(c >> 16); q[1] = (uint8_t)(c >> 8); q[2] = (uint8_t)c; q[3] = (uint8_t)(c >> 24); }
+        if (has_nrm && sb[L->nrm.stream]) memcpy(tb_nrm + i * 3, sb[L->nrm.stream] + (size_t)vi * ss[L->nrm.stream] + (U)L->nrm.off, 12);
+        for (int s = 0; s < ns; s++) {
+            if (gen[s]) continue;
+            float *t = tb_tc[s] + i * 4; t[0] = t[1] = t[2] = 0; t[3] = 1;
+            const VAttr *ta = &L->tc[srcset[s]];
+            if (ta->type >= 0 && ta->type <= 3 && sb[ta->stream]) attr_read(ta->type, sb[ta->stream] + (size_t)vi * ss[ta->stream] + (U)ta->off, t);
+            if (dim[s] == 4 || dim[s] == 3) {}  /* komponen ekstra sudah 0 / 1 */
+        }
+    }
+    has_col = has_col && sb[L->dif.stream]; has_nrm = has_nrm && sb[L->nrm.stream];
+
+    /* state */
+    apply_viewport(); apply_raster(); apply_blend_alpha_stencil(); apply_fog(rhw);
+    apply_lighting(L, rhw); apply_matrices(L, rhw);
+    for (int u = 0; u < g_units; u++) {
+        set_unit(u);
+        if (u < ns) {
+            ComTrace *t = stx[u];
+            if (!g_ten[u]) { glEnable(GL_TEXTURE_2D); g_ten[u] = 1; }
+            if (t) { tex_ensure(t, u); tex_sampler(t, u); } else bind_tex(u, g_white);
+            stage_env(u); stage_texmat(u, gen[u], cnt[u], tflg[u]);
+            set_cunit(u);
+            if (gen[u]) { if (g_ca_tc[u]) { glDisableClientState(GL_TEXTURE_COORD_ARRAY); g_ca_tc[u] = 0; } }
+            else {
+                if (!g_ca_tc[u]) { glEnableClientState(GL_TEXTURE_COORD_ARRAY); g_ca_tc[u] = 1; }
+                glTexCoordPointer(dim[u], GL_FLOAT, 16, tb_tc[u]);
+            }
+        } else {
+            if (g_ten[u]) { glDisable(GL_TEXTURE_2D); g_ten[u] = 0; }
+            if (g_tg_on[u]) { stage_texmat(u, 0, 0, 0); }
+            if (g_ca_tc[u]) { set_cunit(u); glDisableClientState(GL_TEXTURE_COORD_ARRAY); g_ca_tc[u] = 0; }
+        }
+    }
+    glVertexPointer(4, GL_FLOAT, 0, tb_pos);
+    if (has_col) { if (!g_ca_col) { glEnableClientState(GL_COLOR_ARRAY); g_ca_col = 1; } glColorPointer(4, GL_UNSIGNED_BYTE, 0, tb_col); }
+    else { if (g_ca_col) { glDisableClientState(GL_COLOR_ARRAY); g_ca_col = 0; } glColor4f(1, 1, 1, 1); }
+    if (has_nrm) { if (!g_ca_nrm) { glEnableClientState(GL_NORMAL_ARRAY); g_ca_nrm = 1; } glNormalPointer(GL_FLOAT, 0, tb_nrm); }
+    else { if (g_ca_nrm) { glDisableClientState(GL_NORMAL_ARRAY); g_ca_nrm = 0; } glNormal3f(0, 0, 1); }
+    if (indexed) glDrawElements(prim_gl[prim], (int)ni, GL_UNSIGNED_SHORT, tb_idx);
+    else glDrawArrays(prim_gl[prim], 0, (int)nv);
+}
+
+/* ---------------- clear / present / device ---------------- */
+static void be_clear(U count, const I *rects, U flags, U color, U zbits, U stencil) {
+    if (!g_glready) return;
+    glColorMask(1, 1, 1, 1); glDepthMask(1); glStencilMask(0xFFFFFFFFu);
+    float c[4]; argb_f(color, c);
+    glClearColor(c[0], c[1], c[2], c[3]); glClearDepth((double)f_of(zbits)); glClearStencil((int)stencil);
+    unsigned m = ((flags & 1) ? GL_COLOR_BUFFER_BIT : 0) | ((flags & 2) ? GL_DEPTH_BUFFER_BIT : 0) | ((flags & 4) ? GL_STENCIL_BUFFER_BIT : 0);
+    if (m) {
+        glEnable(GL_SCISSOR_TEST);
+        int x, y, w, h;
+        if (count && rects) for (U i = 0; i < count; i++) {
+            map_rect(rects[i * 4], rects[i * 4 + 1], rects[i * 4 + 2] - rects[i * 4], rects[i * 4 + 3] - rects[i * 4 + 1], &x, &y, &w, &h);
+            glScissor(x, y, w, h); glClear(m);
+        } else {
+            map_rect((I)g_vp[0], (I)g_vp[1], (I)g_vp[2], (I)g_vp[3], &x, &y, &w, &h);
+            glScissor(x, y, w, h); glClear(m);
+        }
+        glDisable(GL_SCISSOR_TEST);
+    }
+    memset(sg[G_RAST], 0xFF, sizeof sg[G_RAST]); memset(sg[G_DEPTH], 0xFF, sizeof sg[G_DEPTH]); memset(sg[G_STENCIL], 0xFF, sizeof sg[G_STENCIL]);
+}
+static void sq(int x, int y, int w, int h, float r, float g, float b) {
+    glScissor(x, y, w, h); glClearColor(r, g, b, 1); glClear(GL_COLOR_BUFFER_BIT);
+}
+static void draw_cursor(void) {
+    if (g_cx < 0 || getenv("SL_NOCURSOR")) return;
+    int x = g_ox + (int)(g_cx * g_sc), y = g_oy + (int)(((float)g_bh - g_cy) * g_sc);
+    glColorMask(1, 1, 1, 1); glEnable(GL_SCISSOR_TEST);
+    sq(x - 5, y - 5, 10, 10, 0, 0, 0); sq(x - 3, y - 3, 6, 6, 1, 1, 1);
+    glDisable(GL_SCISSOR_TEST);
+}
+static void be_present(void) {
+    if (!g_glready) return;
+    if (g_rt_on) be_set_rt(NULL);
+    glColorMask(1, 1, 1, 1);
+    if (g_ox > 0 || g_oy > 0) {                      /* bar letterbox hitam */
+        glEnable(GL_SCISSOR_TEST);
+        if (g_ox > 0) { sq(0, 0, g_ox, g_scr_h, 0, 0, 0); sq(g_scr_w - g_ox - 1, 0, g_ox + 1, g_scr_h, 0, 0, 0); }
+        if (g_oy > 0) { sq(0, 0, g_scr_w, g_oy, 0, 0, 0); sq(0, g_scr_h - g_oy - 1, g_scr_w, g_oy + 1, 0, 0, 0); }
+        glDisable(GL_SCISSOR_TEST);
+    }
+    draw_cursor();
+    glFlush();
+    if (g_glx) glXSwapBuffers(NULL, 0); else SDL_GL_SwapWindow(g_win);
+    inval_all();
+}
+static void be_init_gl(void) {
+    if (g_glready) return;
+    p_glActiveTexture = glfn("glActiveTexture"); p_glClientActiveTexture = glfn("glClientActiveTexture");
+    p_glBlendEquation = glfn("glBlendEquation");
+    p_glGenFramebuffers = glfn("glGenFramebuffers"); p_glBindFramebuffer = glfn("glBindFramebuffer");
+    p_glFramebufferTexture2D = glfn("glFramebufferTexture2D"); p_glGenRenderbuffers = glfn("glGenRenderbuffers");
+    p_glBindRenderbuffer = glfn("glBindRenderbuffer"); p_glRenderbufferStorage = glfn("glRenderbufferStorage");
+    p_glFramebufferRenderbuffer = glfn("glFramebufferRenderbuffer"); p_glCheckFramebufferStatus = glfn("glCheckFramebufferStatus");
+    p_glDeleteFramebuffers = glfn("glDeleteFramebuffers"); p_glDeleteRenderbuffers = glfn("glDeleteRenderbuffers");
+    int n = 0; glGetIntegerv(GL_MAX_TEXTURE_UNITS, &n);
+    g_units = n >= 2 ? (n > 4 ? 4 : n) : (p_glActiveTexture ? 2 : 1);
+    if (!p_glActiveTexture || !p_glClientActiveTexture) g_units = 1;
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1); glEnable(GL_NORMALIZE); glDisable(GL_DITHER);
+    uint8_t w4[4] = { 255, 255, 255, 255 };
+    glGenTextures(1, &g_white); glBindTexture(GL_TEXTURE_2D, g_white);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, w4);
+    memset(g_bound, 0xFF, sizeof g_bound); g_bound[0] = g_white;
+    fprintf(stderr, "[sl][d3d8-gl] backend siap: unit tekstur=%d actTex=%p clientTex=%p blendEq=%p FBO=%p\n", g_units,
+            (void *)p_glActiveTexture, (void *)p_glClientActiveTexture, (void *)p_glBlendEquation, (void *)p_glGenFramebuffers);
+    g_glready = 1; inval_all();
+}
+static void be_create_device(U w, U h, U depth) {
+    (void)depth;
+    ensure_sdl_window();
+    g_bw = w ? w : 640; g_bh = h ? h : 480; g_win_w = (int)g_bw; g_win_h = (int)g_bh;
+    if (g_cx >= 0) { g_cx = g_win_w / 2; g_cy = g_win_h / 2; }
+    calc_letterbox(); be_init_gl();
+    glClearColor(0, 0, 0, 1); glClearDepth(1.0); glClearStencil(0);
+    glDepthMask(1); glColorMask(1, 1, 1, 1); glStencilMask(0xFFFFFFFFu);
+    glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
+    inval_all();
+    fprintf(stderr, "[sl][d3d8-gl] device %ux%u -> layar %dx%d skala=%.3f offset=%d,%d\n", g_bw, g_bh, g_scr_w, g_scr_h, g_sc, g_ox, g_oy);
+}
+static void be_reset(U w, U h) {
+    if (!g_glready) return;
+    g_bw = w ? w : g_bw; g_bh = h ? h : g_bh; g_win_w = (int)g_bw; g_win_h = (int)g_bh;
+    calc_letterbox(); be_set_rt(NULL); inval_all();
+}
+
 static void input_pump(void) {
     if (!g_win) return;
     SDL_Event e;
