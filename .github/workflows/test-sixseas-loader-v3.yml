@@ -1,0 +1,168 @@
+name: Test sixseas_loader.c v3 (backend D3D8 -> OpenGL/gl4es, gambar tampil; OpenAL+Vorbis native, DInput8 stub) - compile + dry-run + libeglshim
+
+# Loader PE32 (x86) untuk "Secrets Of Six Seas" game.exe, tanpa Wine.
+# Turunan dari test-luxor-loader-v20.yml, reuse kerangka PE mapper + IAT
+# resolver + KERNEL32 lengkap + SEH x86 + gamepad->mouse/keyboard.
+#
+# v3: backend render D3D8 -> OpenGL 1.x (gl4es) sudah ada (lihat header sixseas_loader.c).
+# Workflow ini juga membangun libeglshim.so (armhf) - SAMA dgn shim Luxor v20.
+#
+# STATUS: semua 146 import KERNEL32/USER32/ADVAPI32/SHELL32/SHLWAPI/
+# d3d8/DINPUT8/OpenAL32/vorbisfile sudah punya shim (lihat ringkasan di
+# luxor_loader.c vs game.exe). BEDA UTAMA: Direct3DCreate8 di sini masih
+# TRACE-ONLY (logging method D3D8 yang dipanggil, bukan render sungguhan),
+# karena game ini tidak punya jalur OpenGL sama sekali (beda dari Luxor3
+# yang pakai OpenGL 1.1 fixed-function). Backend render GLES2 asli untuk
+# D3D8 BELUM ditulis - itu pekerjaan tahap berikutnya setelah log method
+# dari dry-run/jalan sungguhan ini dianalisis.
+#
+# Cara pakai:
+# 1. Commit file ini sebagai .github/workflows/test-sixseas-loader-v3.yml
+# 2. Pastikan game/game.exe (dari "Secrets Of Six Seas") sudah ada di repo
+# 3. Run workflow manual lewat tab Actions.
+
+on:
+  workflow_dispatch: {}
+
+jobs:
+  test-loader:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repo (supaya game/game.exe yang sudah di-commit ikut terbaca)
+        uses: actions/checkout@v4
+
+      - name: Install gcc multilib + SDL2 + GL + OpenAL + vorbisfile dev (i386) untuk compile -m32
+        timeout-minutes: 5
+        run: |
+          sudo dpkg --add-architecture i386
+          sudo apt-get update -o Acquire::Retries=2 -o Acquire::http::Timeout=15
+          sudo apt-get install -y gcc-multilib g++-multilib libsdl2-dev:i386 \
+            libgl1-mesa-dev:i386 libopenal-dev:i386 libvorbis-dev:i386 pkg-config
+
+      - name: Checkout source sixseas_loader.c (sudah ditulis di repo sbg src/sixseas_loader.c)
+        run: |
+          mkdir -p src
+          ls -la src/ || true
+          test -f src/sixseas_loader.c || { echo "!! src/sixseas_loader.c belum ada di repo"; exit 1; }
+          grep -q 'BACKEND: Direct3D8 fixed-function -> OpenGL' src/sixseas_loader.c || { echo "!! src/sixseas_loader.c masih versi lama (v2 trace-only) - ganti dgn v3"; exit 1; }
+          echo "sixseas_loader.c v3 ditemukan"
+
+      - name: Compile (mode normal, -m32, CAN_EXEC + SDL2 + GL + OpenAL + vorbisfile aktif)
+        timeout-minutes: 3
+        run: |
+          export PKG_CONFIG_PATH=/usr/lib/i386-linux-gnu/pkgconfig:/usr/lib/i386-linux-gnu/pkgconfig/
+          export PKG_CONFIG_LIBDIR=/usr/lib/i386-linux-gnu/pkgconfig
+          SDL_CFLAGS="$(pkg-config --cflags sdl2 2>/dev/null)"
+          SDL_LIBS="$(pkg-config --libs sdl2 2>/dev/null)"
+          if [ -z "$SDL_LIBS" ]; then
+            SDL_CFLAGS=""
+            SDL_LIBS="-L/usr/lib/i386-linux-gnu -lSDL2"
+          fi
+          echo "SDL_CFLAGS=$SDL_CFLAGS"
+          echo "SDL_LIBS=$SDL_LIBS"
+          gcc -m32 -O1 -o out_loader src/sixseas_loader.c $SDL_CFLAGS $SDL_LIBS -lGL -lpthread -ldl
+          echo "Compile OK (mode normal v3, -m32, SDL2+GL+dl linked, OpenAL/vorbisfile via dlopen runtime)"
+          file out_loader
+
+      - name: Compile (mode DRYRUN eksplisit, sebagai pembanding)
+        timeout-minutes: 3
+        run: |
+          gcc -m32 -DDRYRUN -O1 -o out_loader_dry src/sixseas_loader.c -lpthread
+          echo "Compile OK (mode DRYRUN)"
+
+      - name: Jalankan --dry terhadap game.exe asli
+        run: |
+          if [ -f "game/game.exe" ]; then
+            echo "Ketemu game/game.exe, jalankan --dry terhadap exe asli..."
+            ./out_loader --dry --trace game/game.exe
+          else
+            echo "!! game/game.exe tidak ditemukan di repo setelah checkout."
+            exit 1
+          fi
+
+      - name: Install cross-compiler armhf untuk shim EGL native
+        timeout-minutes: 3
+        run: |
+          sudo apt-get install -y gcc-arm-linux-gnueabihf
+
+      - name: "Tulis + compile eglshim.c (armhf, native) - identik dgn Luxor v20"
+        timeout-minutes: 3
+        run: |
+          mkdir -p src
+          cat > src/eglshim.c <<'EGLSHIM_EOF'
+          /*
+           * eglshim.c (armhf, NATIVE) - shim EGL utk SDL_VIDEO_EGL_DRIVER.
+           * Meneruskan semua egl* ke libEGL asli (Mali). Setelah eglMakeCurrent pertama yang
+           * berhasil, memanggil set_getprocaddress() + initialize_gl4es() milik gl4es supaya
+           * gl4es memakai context GLES yang sudah dibuat SDL. Loader x86 tidak bisa memanggil
+           * fungsi ini sendiri (box86 hanya membuat jembatan utk fungsi yang ada di tabelnya).
+           */
+          #define _GNU_SOURCE
+          #include <dlfcn.h>
+          #include <stdio.h>
+          #include <stdlib.h>
+          #include <string.h>
+          typedef unsigned (*fn_t)(unsigned, unsigned, unsigned, unsigned, unsigned);
+          static void *g_real;
+          static void *real_sym(const char *n) {
+              if (!g_real) {
+                  const char *p = getenv("LUXOR_REAL_EGL");
+                  g_real = dlopen(p ? p : "/usr/lib32/libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
+                  if (!g_real) g_real = dlopen("libEGL.so.1", RTLD_NOW | RTLD_LOCAL);
+                  dprintf(2, "[shim] libEGL asli=%p\n", g_real);
+              }
+              return g_real ? dlsym(g_real, n) : NULL;
+          }
+          #define FWD(n) unsigned n(unsigned a, unsigned b, unsigned c, unsigned d, unsigned e) { \
+              static fn_t f; if (!f) f = (fn_t)real_sym(#n); \
+              if (!f) { dprintf(2, "[shim] %s tidak ada di libEGL asli\n", #n); return 0; } \
+              return f(a, b, c, d, e); }
+          FWD(eglGetError) FWD(eglGetDisplay) FWD(eglInitialize) FWD(eglTerminate) FWD(eglQueryString)
+          FWD(eglGetConfigs) FWD(eglChooseConfig) FWD(eglGetConfigAttrib) FWD(eglCreateWindowSurface)
+          FWD(eglCreatePbufferSurface) FWD(eglCreatePixmapSurface) FWD(eglDestroySurface) FWD(eglQuerySurface)
+          FWD(eglBindAPI) FWD(eglQueryAPI) FWD(eglWaitClient) FWD(eglReleaseThread) FWD(eglSurfaceAttrib)
+          FWD(eglBindTexImage) FWD(eglReleaseTexImage) FWD(eglSwapInterval) FWD(eglCreateContext)
+          FWD(eglDestroyContext) FWD(eglQueryContext) FWD(eglWaitGL) FWD(eglWaitNative) FWD(eglSwapBuffers)
+          FWD(eglCopyBuffers) FWD(eglGetCurrentContext) FWD(eglGetCurrentSurface) FWD(eglGetCurrentDisplay)
+          FWD(eglGetProcAddress)
+
+          static int g_init;
+          static void gl4es_init(void) {
+              if (g_init) return;
+              g_init = 1;
+              const char *p = getenv("LUXOR_GL4ES"); if (!p) p = "/usr/lib32/gl4es/libGL.so.1";
+              void *h = dlopen(p, RTLD_NOW);
+              void (*setgp)(void *) = h ? (void (*)(void *))dlsym(h, "set_getprocaddress") : NULL;
+              void (*ini)(void)     = h ? (void (*)(void))dlsym(h, "initialize_gl4es") : NULL;
+              dprintf(2, "[shim] gl4es=%s h=%p set_getprocaddress=%p initialize_gl4es=%p\n", p, h, (void *)setgp, (void *)ini);
+              if (setgp && !getenv("LUXOR_NOSET")) { setgp(real_sym("eglGetProcAddress")); dprintf(2, "[shim] set_getprocaddress ok\n"); }
+              if (ini) { dprintf(2, "[shim] initialize_gl4es...\n"); ini(); dprintf(2, "[shim] initialize_gl4es selesai\n"); }
+          }
+          unsigned eglMakeCurrent(unsigned d, unsigned s1, unsigned s2, unsigned c) {
+              static fn_t f; if (!f) f = (fn_t)real_sym("eglMakeCurrent");
+              unsigned r = f ? f(d, s1, s2, c, 0) : 0;
+              dprintf(2, "[shim] eglMakeCurrent ctx=0x%x -> %u\n", c, r);
+              if (r && c) gl4es_init();
+              return r;
+          }
+          EGLSHIM_EOF
+          arm-linux-gnueabihf-gcc -shared -fPIC -O2 -Wall -o libeglshim.so src/eglshim.c -ldl
+          file libeglshim.so
+
+      - name: Upload binary hasil compile
+        uses: actions/upload-artifact@v4
+        with:
+          name: sixseas-loader-x86-binary-v3
+          path: |
+            out_loader
+            out_loader_dry
+            libeglshim.so
+          retention-days: 30
+
+      - name: Summary
+        run: |
+          echo "## Hasil test sixseas_loader.c v3" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "Backend D3D8 -> OpenGL (gl4es) aktif. Artifact: out_loader (x86), libeglshim.so (armhf)." >> "$GITHUB_STEP_SUMMARY"
+          echo "Jalankan di device dgn run_sixseas.sh v3 dan kirim log_sixseas.txt." >> "$GITHUB_STEP_SUMMARY"
