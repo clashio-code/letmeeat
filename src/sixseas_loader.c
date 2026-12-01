@@ -1886,9 +1886,34 @@ static I WINAPI didev_Unacquire(ComTrace *self) { (void)self; return 0; }
 static I WINAPI didev_SetDataFormat(ComTrace *self, void *fmt) { (void)self;(void)fmt; return 0; }
 static I WINAPI didev_SetCooperativeLevel(ComTrace *self, U hwnd, U fl) { (void)self;(void)hwnd;(void)fl; return 0; }
 static I WINAPI didev_SetEventNotification(ComTrace *self, void *ev) { (void)self;(void)ev; return 0; }
+static float g_cx, g_cy;   /* definisi sebenarnya di bagian input di bawah */
+#ifdef CAN_EXEC
+static void input_pump(void);
+#endif
+static ComTrace *g_di_mouse;
+/* GetDeviceData (buffered): selalu 0 elemen */
+static I WINAPI didev_GetDeviceData(ComTrace *self, U cb, void *dod, U *inout, U fl) { (void)self;(void)cb;(void)dod;(void)fl; if (inout) *inout = 0; return 0; }
 static I WINAPI didev_GetDeviceState(ComTrace *self, U size, void *buf) {
-    (void)self; if (!buf) return 0x80070057; /* E_INVALIDARG */
+    if (!buf) return 0x80070057; /* E_INVALIDARG */
     memset(buf, 0, size);
+    if (self == g_di_mouse) {
+        /* DIMOUSESTATE (16 byte) / DIMOUSESTATE2 (20 byte): lX,lY,lZ lalu rgbButtons[]. */
+        static int px = -100000, py = -100000; static unsigned n_log;
+#ifdef CAN_EXEC
+        input_pump();
+#endif
+        int cx = (int)g_cx, cy = (int)g_cy;
+        if (px == -100000) { px = cx; py = cy; }
+        if (size >= 16) {
+            I *d = (I *)buf; d[0] = cx - px; d[1] = cy - py; d[2] = 0;
+            uint8_t *b = (uint8_t *)buf + 12; U nb = size - 12 > 8 ? 8 : size - 12;
+            if (nb > 0) b[0] = g_key[1] ? 0x80 : 0;
+            if (nb > 1) b[1] = g_key[2] ? 0x80 : 0;
+            if ((g_key[1] || g_key[2]) && n_log++ < 10) fprintf(stderr, "[sl] DInput mouse: GetDeviceState(size=%u) tombol kiri=%d kanan=%d\n", size, g_key[1], g_key[2]);
+        }
+        px = cx; py = cy;
+        return 0;
+    }
     if (size == 256) memcpy(buf, g_key, 256); /* layout DIKEYBOARD: 256 byte, bit7=down, index = DIK_* (beda numbering dr VK_* tapi cukup utk tombol dasar ASCII/alnum yg overlap) */
     return 0;
 }
@@ -1899,6 +1924,7 @@ static ComTrace *didevice_new(void) {
     c->vtbl[7] = (void *)(uintptr_t)didev_Acquire;
     c->vtbl[8] = (void *)(uintptr_t)didev_Unacquire;
     c->vtbl[9] = (void *)(uintptr_t)didev_GetDeviceState;
+    c->vtbl[10] = (void *)(uintptr_t)didev_GetDeviceData;
     c->vtbl[11] = (void *)(uintptr_t)didev_SetDataFormat;
     c->vtbl[12] = (void *)(uintptr_t)didev_SetEventNotification;
     c->vtbl[13] = (void *)(uintptr_t)didev_SetCooperativeLevel;
@@ -1910,17 +1936,21 @@ static const char *di8_names[D3D_MAXMETHODS] = {
     "RunControlPanel","Initialize","FindDevice","EnumDevicesBySemantics","ConfigureDevices",
 };
 static I WINAPI di8_CreateDevice(ComTrace *self, void *rguid, void **out, void *unk) {
-    (void)self;(void)rguid;(void)unk;
-    if (!g_di_keyboard) g_di_keyboard = didevice_new();
-    g_di_keyboard->refcount++;
-    if (out) *out = g_di_keyboard;
-    TR("IDirectInput8::CreateDevice -> device keyboard stub\n");
+    (void)self;(void)unk;
+    static int n_call;
+    U d1 = rguid ? *(U *)rguid : 0; int idx = n_call++;
+    int is_mouse = (d1 == 0x6F1D2B60u || d1 == 0x6F1D2B80u) || (d1 != 0x6F1D2B61u && d1 != 0x6F1D2B82u && idx == 1);
+    ComTrace **slot = is_mouse ? &g_di_mouse : &g_di_keyboard;
+    if (!*slot) *slot = didevice_new();
+    (*slot)->refcount++;
+    if (out) *out = *slot;
+    TR("IDirectInput8::CreateDevice guid=%08x -> device %s stub\n", d1, is_mouse ? "mouse" : "keyboard");
     return 0;
 }
 static ComTrace *g_di8;
 static I WINAPI w_DirectInput8Create(void *hinst, U version, void *riidltf, void **out, void *unk) {
     (void)hinst;(void)version;(void)riidltf;(void)unk;
-    TR("DirectInput8Create -> objek stub (hanya keyboard)\n");
+    TR("DirectInput8Create -> objek stub (keyboard + mouse)\n");
     if (!g_di8) { g_di8 = com_trace_new(di8_names); g_di8->vtbl[3] = (void *)(uintptr_t)di8_CreateDevice; }
     g_di8->refcount++;
     if (out) *out = g_di8;
