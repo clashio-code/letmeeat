@@ -1952,7 +1952,8 @@ static void apply_fog(int rhw) {
     glFogfv(GL_FOG_COLOR, c);
 }
 static void apply_lighting(const VLayout *L, int rhw) {
-    int lit = g_rs[137] && !rhw && !L->prog, has_col = L->dif.type == 4;
+    static int nol = -1; if (nol < 0) nol = getenv("SL_NOLIGHT") != NULL;      /* diagnosa: matikan lighting GL */
+    int lit = g_rs[137] && !rhw && !L->prog && !nol, has_col = L->dif.type == 4;
     U h = 2166136261u, hd[8] = { (U)lit, (U)has_col, g_rs[139], g_rs[141], g_rs[142], g_rs[29], g_rs[145] | g_rs[146] << 8 | g_rs[147] << 16 | g_rs[148] << 24 };
     h = fnv(hd, 7, h);
     if (lit) {
@@ -2063,6 +2064,8 @@ static void stage_env(int u) {
     U sg2[16] = { t[1], t[2], t[3], t[4], t[5], t[6], t[26], t[27], g_rs[60] };
     if (!memcmp(g_envsig[u], sg2, 9 * 4)) return;
     memcpy(g_envsig[u], sg2, 9 * 4);
+    static int nocomb = -1; if (nocomb < 0) nocomb = getenv("SL_NOCOMBINE") != NULL;   /* diagnosa: tanpa GL_COMBINE */
+    if (nocomb) { glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, t[1] == 2 ? (int)GL_REPLACE : (int)GL_MODULATE); return; }
     glTexEnvi(GL_TEXTURE_ENV, GL_TEXTURE_ENV_MODE, (int)GL_COMBINE);
     float tf[4]; argb_f(g_rs[60], tf); glTexEnvfv(GL_TEXTURE_ENV, GL_TEXTURE_ENV_COLOR, tf);
     set_combine(0, t[1], t[26], t[2], t[3]);
@@ -2222,6 +2225,7 @@ static void be_draw(int prim, U primCount, U startVertex, int indexed, const voi
     else { if (g_ca_col) { glDisableClientState(GL_COLOR_ARRAY); g_ca_col = 0; } glColor4f(1, 1, 1, 1); }
     if (has_nrm) { if (!g_ca_nrm) { glEnableClientState(GL_NORMAL_ARRAY); g_ca_nrm = 1; } glNormalPointer(GL_FLOAT, 0, tb_nrm); }
     else { if (g_ca_nrm) { glDisableClientState(GL_NORMAL_ARRAY); g_ca_nrm = 0; } glNormal3f(0, 0, 1); }
+    { static int nd; if (nd++ < 12) fprintf(stderr, "[sl][d3d8-gl] draw#%d prim=%d n=%u nv=%u fvf/vs=%08x lit=%d col=%d nrm=%d ns=%d tex0=%p z=%u blend=%u fog=%u\n", nd, prim, ni, nv, g_vs, (int)(g_rs[137] != 0), has_col, has_nrm, ns, (void *)g_tex[0], g_rs[7], g_rs[27], g_rs[28]); fflush(NULL); }
     if (indexed) glDrawElements(prim_gl[prim], (int)ni, GL_UNSIGNED_SHORT, tb_idx);
     else glDrawArrays(prim_gl[prim], 0, (int)nv);
 }
@@ -2284,7 +2288,7 @@ static void be_init_gl(void) {
     int n = 0; glGetIntegerv(GL_MAX_TEXTURE_UNITS, &n);
     g_units = n >= 2 ? (n > 4 ? 4 : n) : (p_glActiveTexture ? 2 : 1);
     if (!p_glActiveTexture || !p_glClientActiveTexture) g_units = 1;
-    glPixelStorei(GL_UNPACK_ALIGNMENT, 1); glEnable(GL_NORMALIZE); glDisable(GL_DITHER);
+    glPixelStorei(GL_UNPACK_ALIGNMENT, 1); if (!getenv("SL_NONORM")) glEnable(GL_NORMALIZE); glDisable(GL_DITHER);
     uint8_t w4[4] = { 255, 255, 255, 255 };
     glGenTextures(1, &g_white); glBindTexture(GL_TEXTURE_2D, g_white);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST); glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
