@@ -1,0 +1,50 @@
+name: build-patched-exe
+on: workflow_dispatch
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: zhinea/tinydroid
+          ref: v0.11.5
+      - name: Apply patch
+        run: |
+          cat > /tmp/fix.patch <<'PATCH'
+          diff --git a/core/src/a64/jni.rs b/core/src/a64/jni.rs
+          index dd330e0..b22b18d 100644
+          --- a/core/src/a64/jni.rs
+          +++ b/core/src/a64/jni.rs
+          @@ -145,6 +145,17 @@ fn call(vm: &mut Vm, c: &mut Ctx, t: u8, kind: u8, mode: u8) -> NRes {
+               }
+               let o = deref(vm, c, c.cpu.x[1]);
+               if o == 0 { return Err(Trap::New("Ljava/lang/NullPointerException;", format!("JNI call on null: {}", vm.mpretty(m)))); }
+          +    if kind == 1 && vm.mth(m).class == vm.k.string && vm.mname(m) == b"<init>" {
+          +        // AllocObject and then the constructor: the string comes out of the factory, and takes the place of the object
+          +        let m = crate::natives::lang::string_factory(vm, m);
+          +        let done: ContFn = |vm, st, r| {
+          +            let c = vm.ctx().unwrap();
+          +            match r { Ok(s) => c.locals.iter_mut().filter(|x| **x == st[0]).for_each(|x| *x = s as u32), Err(e) => c.exc = e }
+          +            c.cpu.w(0, 0);
+          +            Ok(0)
+          +        };
+          +        return Err(Trap::call(m, &a).then(done, &[o], 1).catching().retry());
+          +    }
+               a.insert(0, o);
+               let m = if kind == 1 { m } else { let oc = vm.heap.class_of(o); vm.select(oc, m) };
+               invoke(m, &a, t, 0)
+          PATCH
+          git apply --verbose /tmp/fix.patch
+      - name: Install tools
+        run: |
+          rustup target add x86_64-pc-windows-gnu
+          python3 -m venv ~/zig
+          ~/zig/bin/pip install --require-hashes -r tools/dev/zig.txt
+      - name: Build
+        run: |
+          . ~/zig/bin/activate
+          cargo zigbuild --release -p tinydroid --no-default-features --target x86_64-pc-windows-gnu
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tinydroid-patched
+          path: target/x86_64-pc-windows-gnu/release/tinydroid.exe
